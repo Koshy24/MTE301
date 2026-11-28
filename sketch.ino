@@ -727,7 +727,7 @@ void renderHomeScreen() {
   if (store.inventory[1] < 10) lcd.print(F("  "));
   else if (store.inventory[1] < 100) lcd.print(' ');
 
-  lcd.print(F(" MENU"));
+  lcd.print(F(" OK"));
 }
 
 void renderScreen() {
@@ -776,7 +776,7 @@ void renderScreen() {
       lcd.setCursor(0, 1);
       lcd.print(F("Qty: "));
       lcd.print(manualQty);
-      lcd.print(F("  (OK=Next)"));
+      lcd.print(F("  OK=Next"));
       break;
 
     case SCR_MANUAL_CONFIRM:
@@ -889,14 +889,14 @@ void renderScreen() {
       lcd.print(invCapIdx + 1);
       lcd.print(F(" Pill Count"));
       lcd.setCursor(0, 1);
-      lcd.print(F("Pills: "));
+      lcd.print(F("Pills:"));
       lcd.print(invEditVal);
-      lcd.print(F(" OK=Save"));
+      lcd.print(F(" OK=Sv"));
       break;
 
     case SCR_CLOCK_EDIT:
       lcd.setCursor(0, 0);
-      lcd.print(F("Set Clock "));
+      lcd.print(F("Clock: "));
       lcd.print(DAY_NAMES[editDay]);
       lcd.print(' ');
       printTwoDigits(editHour);
