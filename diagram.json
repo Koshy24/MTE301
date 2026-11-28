@@ -29,7 +29,7 @@
       "id": "stepper1",
       "top": -115,
       "left": 490,
-      "attrs": { "size": "17", "arrow": "orange" }
+      "attrs": { "size": "17", "arrow": "orange", "display": "angle" }
     },
     {
       "type": "wokwi-a4988",
@@ -43,7 +43,7 @@
       "id": "stepper2",
       "top": 80,
       "left": 490,
-      "attrs": { "size": "17", "arrow": "cyan" }
+      "attrs": { "size": "17", "arrow": "cyan", "display": "angle" }
     },
     {
       "type": "wokwi-pushbutton",
@@ -125,9 +125,12 @@
     [ "uno:4", "drv1:STEP", "orange", [ "v-45", "h145" ] ],
     [ "uno:5", "drv1:DIR", "gold", [ "v-35", "h155" ] ],
     [ "uno:5V", "drv1:VDD", "red", [ "v15", "h200", "v-260" ] ],
+    [ "drv1:VDD", "drv1:VMOT", "red", [ "h10", "v-70" ] ],
     [ "drv1:RESET", "drv1:SLEEP", "red", [ "h-12", "v10" ] ],
     [ "drv1:SLEEP", "drv1:VDD", "red", [ "h-18", "v-20" ] ],
     [ "uno:GND.1", "drv1:GND.1", "black", [ "v-15", "h240" ] ],
+    [ "drv1:GND.1", "drv1:GND.2", "black", [ "h12", "v-50" ] ],
+    [ "drv1:ENABLE", "uno:GND.1", "black", [ "h-15", "v75" ] ],
     [ "drv1:1B", "stepper1:B-", "orange", [ "h0" ] ],
     [ "drv1:1A", "stepper1:B+", "yellow", [ "h0" ] ],
     [ "drv1:2A", "stepper1:A+", "blue", [ "h0" ] ],
@@ -136,9 +139,12 @@
     [ "uno:6", "drv2:STEP", "cyan", [ "v-20", "h170", "v195" ] ],
     [ "uno:7", "drv2:DIR", "blue", [ "v-10", "h180", "v195" ] ],
     [ "uno:5V", "drv2:VDD", "red", [ "v15", "h215", "v-65" ] ],
+    [ "drv2:VDD", "drv2:VMOT", "red", [ "h10", "v-70" ] ],
     [ "drv2:RESET", "drv2:SLEEP", "red", [ "h-12", "v10" ] ],
     [ "drv2:SLEEP", "drv2:VDD", "red", [ "h-18", "v-20" ] ],
     [ "uno:GND.2", "drv2:GND.1", "black", [ "v20", "h230", "v-70" ] ],
+    [ "drv2:GND.1", "drv2:GND.2", "black", [ "h12", "v-50" ] ],
+    [ "drv2:ENABLE", "uno:GND.2", "black", [ "h-15", "v75" ] ],
     [ "drv2:1B", "stepper2:B-", "orange", [ "h0" ] ],
     [ "drv2:1A", "stepper2:B+", "yellow", [ "h0" ] ],
     [ "drv2:2A", "stepper2:A+", "blue", [ "h0" ] ],
