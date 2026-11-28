@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "author": "Pill Sorting Dispenser Team",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-arduino-uno",
+      "id": "uno",
+      "top": 60,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-lcd1602",
+      "id": "lcd1",
+      "top": -150,
+      "left": -10,
+      "attrs": { "pins": "i2c" }
+    },
+    {
+      "type": "wokwi-a4988",
+      "id": "drv1",
+      "top": -80,
+      "left": 370,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-stepper-motor",
+      "id": "stepper1",
+      "top": -115,
+      "left": 490,
+      "attrs": { "size": "17", "arrow": "orange", "display": "angle" }
+    },
+    {
+      "type": "wokwi-a4988",
+      "id": "drv2",
+      "top": 115,
+      "left": 370,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-stepper-motor",
+      "id": "stepper2",
+      "top": 80,
+      "left": 490,
+      "attrs": { "size": "17", "arrow": "cyan", "display": "angle" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_up",
+      "top": 310,
+      "left": -35,
+      "attrs": { "color": "blue", "label": "UP", "key": "ArrowUp", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_down",
+      "top": 310,
+      "left": 45,
+      "attrs": { "color": "blue", "label": "DOWN", "key": "ArrowDown", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_ok",
+      "top": 310,
+      "left": 125,
+      "attrs": { "color": "green", "label": "OK", "key": "Enter", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_back",
+      "top": 310,
+      "left": 205,
+      "attrs": { "color": "red", "label": "BACK", "key": "Escape", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_manual",
+      "top": 310,
+      "left": 290,
+      "attrs": { "color": "magenta", "label": "MANUAL", "key": "m", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_ir",
+      "top": 310,
+      "left": 435,
+      "attrs": { "color": "yellow", "label": "IR PILL", "key": "p", "bounce": "0" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "txt_cap1",
+      "top": -145,
+      "left": 495,
+      "attrs": { "text": "CAPSULE 1 (Stepper 1)" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "txt_cap2",
+      "top": 245,
+      "left": 495,
+      "attrs": { "text": "CAPSULE 2 (Stepper 2)" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "txt_ui",
+      "top": 280,
+      "left": -35,
+      "attrs": { "text": "LCD CONTROLS (Keys: Arrows, Enter, Esc, M)" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "txt_ir",
+      "top": 280,
+      "left": 390,
+      "attrs": { "text": "IR SENSOR SIM (Press P when pill drops)" }
+    }
+  ],
+  "connections": [
+    [ "uno:GND.1", "lcd1:GND", "black", [ "v-25", "h-120" ] ],
+    [ "uno:5V", "lcd1:VCC", "red", [ "v15", "h-175", "v-310" ] ],
+    [ "uno:A4", "lcd1:SDA", "green", [ "v25", "h-220", "v-325" ] ],
+    [ "uno:A5", "lcd1:SCL", "blue", [ "v35", "h-240", "v-340" ] ],
+
+    [ "uno:4", "drv1:STEP", "orange", [ "v-45", "h145" ] ],
+    [ "uno:5", "drv1:DIR", "gold", [ "v-35", "h155" ] ],
+    [ "uno:5V", "drv1:VDD", "red", [ "v15", "h200", "v-260" ] ],
+    [ "drv1:VDD", "drv1:VMOT", "red", [ "h10", "v-70" ] ],
+    [ "drv1:RESET", "drv1:SLEEP", "red", [ "h-12", "v10" ] ],
+    [ "drv1:SLEEP", "drv1:VDD", "red", [ "h-18", "v-20" ] ],
+    [ "uno:GND.1", "drv1:GND.1", "black", [ "v-15", "h240" ] ],
+    [ "drv1:GND.1", "drv1:GND.2", "black", [ "h12", "v-50" ] ],
+    [ "drv1:ENABLE", "uno:GND.1", "black", [ "h-15", "v75" ] ],
+    [ "drv1:1B", "stepper1:B-", "orange", [ "h0" ] ],
+    [ "drv1:1A", "stepper1:B+", "yellow", [ "h0" ] ],
+    [ "drv1:2A", "stepper1:A+", "blue", [ "h0" ] ],
+    [ "drv1:2B", "stepper1:A-", "purple", [ "h0" ] ],
+
+    [ "uno:6", "drv2:STEP", "cyan", [ "v-20", "h170", "v195" ] ],
+    [ "uno:7", "drv2:DIR", "blue", [ "v-10", "h180", "v195" ] ],
+    [ "uno:5V", "drv2:VDD", "red", [ "v15", "h215", "v-65" ] ],
+    [ "drv2:VDD", "drv2:VMOT", "red", [ "h10", "v-70" ] ],
+    [ "drv2:RESET", "drv2:SLEEP", "red", [ "h-12", "v10" ] ],
+    [ "drv2:SLEEP", "drv2:VDD", "red", [ "h-18", "v-20" ] ],
+    [ "uno:GND.2", "drv2:GND.1", "black", [ "v20", "h230", "v-70" ] ],
+    [ "drv2:GND.1", "drv2:GND.2", "black", [ "h12", "v-50" ] ],
+    [ "drv2:ENABLE", "uno:GND.2", "black", [ "h-15", "v75" ] ],
+    [ "drv2:1B", "stepper2:B-", "orange", [ "h0" ] ],
+    [ "drv2:1A", "stepper2:B+", "yellow", [ "h0" ] ],
+    [ "drv2:2A", "stepper2:A+", "blue", [ "h0" ] ],
+    [ "drv2:2B", "stepper2:A-", "purple", [ "h0" ] ],
+
+    [ "btn_up:2.l", "uno:A0", "blue", [ "v-20", "h215" ] ],
+    [ "btn_up:1.l", "uno:GND.3", "black", [ "v20", "h185", "v-85" ] ],
+
+    [ "btn_down:2.l", "uno:A1", "cyan", [ "v-25", "h145" ] ],
+    [ "btn_down:1.l", "uno:GND.3", "black", [ "v20", "h105", "v-85" ] ],
+
+    [ "btn_ok:2.l", "uno:A2", "green", [ "v-30", "h75" ] ],
+    [ "btn_ok:1.l", "uno:GND.3", "black", [ "v20", "h25", "v-85" ] ],
+
+    [ "btn_back:2.l", "uno:A3", "red", [ "v-35", "h5" ] ],
+    [ "btn_back:1.l", "uno:GND.3", "black", [ "v20", "h-55", "v-85" ] ],
+
+    [ "btn_manual:2.l", "uno:3", "magenta", [ "v-275", "h-75" ] ],
+    [ "btn_manual:1.l", "uno:GND.3", "black", [ "v20", "h-140", "v-85" ] ],
+
+    [ "btn_ir:2.l", "uno:2", "yellow", [ "v-290", "h-210" ] ],
+    [ "btn_ir:1.l", "uno:GND.3", "black", [ "v20", "h-285", "v-85" ] ]
+  ],
+  "dependencies": {}
+}
