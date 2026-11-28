@@ -3,27 +3,28 @@
  *  PILL SORTING DISPENSER - 2-CAPSULE WOKWI ARDUINO UNO R3 SIMULATION
  * ============================================================================
  *  Wokwi Hardware (pre-wired in diagram.json):
- *    - 1x Arduino Uno R3
+ *    - 1x Arduino Uno R3 (wokwi-arduino-uno)
  *    - 2x Stepper Motors (Capsule 1 & Capsule 2) via A4988 STEP/DIR Drivers
  *    - 1x IR Pill Sensor on Pin D2 (INT0) — simulated with yellow "IR PILL"
- *         button (press button or 'P' key as a pill drops through the chute)
+ *         button (click button or press 'P' as a pill drops through the chute)
  *    - 1x 16x2 I2C LCD (SDA=A4, SCL=A5, addr 0x27)
  *    - 5x Interface Pushbuttons: UP, DOWN, OK, BACK, MANUAL
  *         (Keyboard shortcuts: ArrowUp, ArrowDown, Enter, Escape, M)
  *
- *  Wokwi Libraries (libraries.txt):
+ *  Wokwi Library (libraries.txt):
  *    - LiquidCrystal I2C
  *
  *  Features:
- *    1. Interactive LCD Interface:
- *       - Manual Dispense (pick Capsule 1, Capsule 2, or Both + quantity 1..10)
- *       - Weekly / Daily Scheduler (4 schedules: ON/OFF, Capsule, HH:MM, Qty,
- *         Daily / Mon-Fri / Sat-Sun / Custom S-M-T-W-T-F-S days)
- *       - Loosen Pills (aggressive CW & CCW shaking to clear jammed pills)
- *       - Pill Inventory counter (auto-decrements, LOW supply warning <= 14)
- *       - Built-in millis() software clock (no RTC required)
+ *    1. Interactive LCD Menu:
+ *       - 1. Manual Dispense (Capsule 1, Capsule 2, or Both + Qty 1..10)
+ *       - 2. Set Schedule (4 schedules: ON/OFF, Capsule, HH:MM, Qty,
+ *            Daily / Mon-Fri / Sat-Sun / Custom S-M-T-W-T-F-S days)
+ *       - 3. Loosen Pills (aggressive CW <-> CCW shaking to clear jams)
+ *       - 4. Pill Count (inventory 0..200, auto-decrements, LOW warning <= 14)
+ *       - 5. Set Clock (Day + HH:MM for built-in millis() software clock)
+ *       - 6. Sim Speed (1x Real / 10x Fast / 60x Demo to test schedules fast!)
  *    2. Motor & IR Verification:
- *       - Motor spins once per pill requested (200 steps = 1 full revolution).
+ *       - Motor spins once per pill requested (200 steps = 360 deg).
  *       - If IR sensor does NOT detect a pill coming out, motor automatically
  *         spins ONCE MORE to retry.
  *       - Aggressive CW <-> CCW loosen function available from menu & Serial.
@@ -58,15 +59,15 @@
 #define M2_STEP_PIN             6
 #define M2_DIR_PIN              7
 
-// Stepper Motion Tuning (tuned for smooth, clear animation in Wokwi)
+// Stepper Motion Tuning (tuned for clearly visible animation in Wokwi)
 #define STEPS_PER_DISPENSE      200   // 200 steps = 1 full 360-deg revolution
-#define DISPENSE_STEP_DELAY_US  4000  // ~0.8s per full revolution in Wokwi
+#define DISPENSE_STEP_DELAY_US  8000  // ~1.6s per full revolution in Wokwi
 
 // Aggressive CW/CCW Pill-Loosening ("Unjam") Tuning
 #define LOOSEN_CYCLES           6     // Number of aggressive CW/CCW oscillations
-#define LOOSEN_SWEEP_STEPS      40    // Sharp sweep angle (~72 deg)
-#define LOOSEN_STEP_DELAY_US    1800  // Fast, punchy speed to shake loose pills
-#define LOOSEN_DIR_PAUSE_MS     35    // Brief reversal pause
+#define LOOSEN_SWEEP_STEPS      45    // Sharp sweep angle (~81 deg)
+#define LOOSEN_STEP_DELAY_US    3000  // Fast, punchy shaking speed
+#define LOOSEN_DIR_PAUSE_MS     40    // Brief reversal pause
 
 // Automatic retry count when IR sensor doesn't detect a pill
 #define MAX_RETRY_SPINS         1
@@ -169,7 +170,7 @@ struct SavedData {
   uint8_t  checksum;
 };
 
-static const uint16_t EEPROM_MAGIC = 0x5045;
+static const uint16_t EEPROM_MAGIC = 0x5046;
 
 const char DAY_NAMES[7][4] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 const char DAY_SHORT[7]    = {'S', 'M', 'T', 'W', 'T', 'F', 'S'};
@@ -192,13 +193,15 @@ StepperA4988 motors[NUM_CAPSULES] = {
 SavedData store;
 
 // Built-in millis() software clock (starts MON 08:00:00)
+// simSpeed: 1 = Real time (1s/s), 10 = Fast (10s/s), 60 = Demo (1 min/s)
 struct SoftClock {
   uint8_t dayOfWeek;     // 0=Sun .. 6=Sat
   uint8_t hour;          // 0..23
   uint8_t minute;        // 0..59
   uint8_t second;        // 0..59
+  uint8_t simSpeed;      // 1, 10, or 60
   unsigned long lastTickMs;
-} softClock = {1, 8, 0, 0, 0};
+} softClock = {1, 8, 0, 0, 1, 0};
 
 int16_t lastTriggeredMin[NUM_SCHEDULES] = {-1, -1, -1, -1};
 
@@ -253,7 +256,8 @@ enum ScreenState : uint8_t {
   SCR_LOOSEN_SELECT,
   SCR_INV_SELECT,
   SCR_INV_EDIT,
-  SCR_CLOCK_EDIT
+  SCR_CLOCK_EDIT,
+  SCR_SIM_SPEED
 };
 
 ScreenState currentScreen = SCR_HOME;
@@ -261,13 +265,14 @@ bool screenDirty = true;
 unsigned long lastClockRedrawMs = 0;
 
 uint8_t mainMenuIdx = 0;
-static const uint8_t MAIN_MENU_COUNT = 5;
+static const uint8_t MAIN_MENU_COUNT = 6;
 
 uint8_t manualCapChoice = 0; // 0=Cap 1, 1=Cap 2, 2=Both
 uint8_t manualQty = 1;
 
 uint8_t selectedSchedIdx = 0;
 uint8_t schedFieldIdx = 0;   // 0=ON/OFF, 1=Cap, 2=Hour, 3=Min, 4=Qty, 5=Days, 6=Save
+uint8_t schedDayMode = 0;    // 0=Daily, 1=Mon-Fri, 2=Sat-Sun, 3=Custom...
 uint8_t customDayCursor = 0;
 Schedule editSched;
 
@@ -360,11 +365,8 @@ void showStatusMessage(const __FlashStringHelper* line1,
     lcd.print(line2);
   }
   if (holdMs > 0) {
-    unsigned long start = millis();
-    while (millis() - start < holdMs) {
-      updateSoftClock();
-      delay(10);
-    }
+    delay(holdMs);
+    softClock.lastTickMs = millis();
   }
 }
 
@@ -388,8 +390,8 @@ void initDefaultSettings() {
 
   // Schedule 1: Capsule 1, Daily at 08:01, 1 pill (ON by default for quick demo!)
   store.schedules[0] = {1, 0, 8,  1, 1, MASK_DAILY};
-  // Schedule 2: Capsule 2, Daily at 08:05, 2 pills (OFF until enabled)
-  store.schedules[1] = {0, 1, 8,  5, 2, MASK_DAILY};
+  // Schedule 2: Capsule 2, Daily at 08:02, 2 pills (OFF until enabled)
+  store.schedules[1] = {0, 1, 8,  2, 2, MASK_DAILY};
   // Schedule 3: Capsule 1, Weekdays (Mon-Fri) at 20:00, 1 pill
   store.schedules[2] = {0, 0, 20, 0, 1, MASK_WEEKDAYS};
   // Schedule 4: Capsule 2, Weekly (Mon only) at 20:00, 1 pill
@@ -416,13 +418,19 @@ void saveSettings() {
 }
 
 // ============================================================================
-//  SOFTWARE CLOCK (ROLLOVER-SAFE MILLIS() TIMEKEEPING)
+//  SOFTWARE CLOCK (SUPPORTS 1x, 10x, 60x SIM SPEED FOR EASY WOKWI DEMOS)
 // ============================================================================
 
 void updateSoftClock() {
+  unsigned long msPerSimSec = 1000UL / softClock.simSpeed;
+  if (msPerSimSec < 10UL) msPerSimSec = 10UL;
+
   unsigned long now = millis();
-  while (now - softClock.lastTickMs >= 1000UL) {
-    softClock.lastTickMs += 1000UL;
+  // Advance at most 60 simulated seconds per call so we never skip over a minute
+  uint8_t maxSteps = 60;
+  while ((now - softClock.lastTickMs >= msPerSimSec) && maxSteps > 0) {
+    softClock.lastTickMs += msPerSimSec;
+    maxSteps--;
     softClock.second++;
     if (softClock.second >= 60) {
       softClock.second = 0;
@@ -435,6 +443,8 @@ void updateSoftClock() {
           softClock.dayOfWeek = (softClock.dayOfWeek + 1) % 7;
         }
       }
+      // Return right on a new minute so checkSchedules() runs immediately!
+      break;
     }
   }
 }
@@ -447,15 +457,14 @@ void updateSoftClock() {
 bool spinOnceAndCheckIr(uint8_t capsuleIdx) {
   armIrSensor();
 
-  // Spin motor ONE full dispense cycle
+  // Spin motor ONE full dispense cycle (360 deg = 200 steps)
   for (int s = 0; s < STEPS_PER_DISPENSE; s++) {
     motors[capsuleIdx].stepOne(1, DISPENSE_STEP_DELAY_US);
   }
 
-  // Wait briefly for pill to pass the IR sensor (press yellow IR PILL button or 'P')
+  // Wait briefly for pill to pass the IR sensor (click yellow IR PILL or 'P')
   unsigned long waitStart = millis();
   while (millis() - waitStart < PILL_DROP_WAIT_MS) {
-    updateSoftClock();
     if (checkIrDetected()) {
       break;
     }
@@ -479,14 +488,14 @@ bool spinOnceAndCheckIr(uint8_t capsuleIdx) {
 }
 
 // Dispense ONE pill:
-//   1. Spin once.
-//   2. If IR sensor didn't detect a pill coming out, spin ONCE MORE.
+//   1. Motor spins once.
+//   2. If IR sensor didn't detect a pill coming out, motor spins ONCE MORE.
 bool dispenseSinglePill(uint8_t capsuleIdx) {
   if (capsuleIdx >= NUM_CAPSULES) return false;
 
   Serial.print(F("[DISPENSE] Capsule "));
   Serial.print(capsuleIdx + 1);
-  Serial.println(F(": Spinning once... (Click IR PILL or press 'P' to confirm pill)"));
+  Serial.println(F(": Spinning once... (Click yellow IR PILL or press 'P' to confirm)"));
 
   if (spinOnceAndCheckIr(capsuleIdx)) {
     Serial.println(F("[IR] Pill detected on first spin!"));
@@ -578,8 +587,10 @@ uint8_t dispensePills(uint8_t capsuleIdx, uint8_t qty, const char* reason) {
     lcd.print(store.inventory[capsuleIdx]);
     lcd.print(F(" pills"));
   }
-  delay(1500);
+  delay(1400);
 
+  // Resync clock tick so fast simSpeed doesn't jump ahead after dispensing
+  softClock.lastTickMs = millis();
   screenDirty = true;
   return confirmed;
 }
@@ -605,12 +616,11 @@ void loosenCapsule(uint8_t capsuleIdx) {
       LOOSEN_STEP_DELAY_US,
       LOOSEN_DIR_PAUSE_MS);
 
-  updateSoftClock();
-
   lcd.setCursor(0, 1);
   lcd.print(F("Loosen Complete!"));
   delay(900);
 
+  softClock.lastTickMs = millis();
   Serial.println(F("[LOOSEN] Complete."));
   screenDirty = true;
 }
@@ -643,7 +653,8 @@ void checkSchedules() {
         currentScreen = SCR_HOME;
         screenDirty = true;
       }
-    } else if (lastTriggeredMin[i] == currentDayMinute) {
+    } else {
+      // Clear guard once clock moves to a different minute so it fires next day
       lastTriggeredMin[i] = -1;
     }
   }
@@ -683,22 +694,6 @@ ButtonId readButtonPress() {
 //  LCD INTERFACE RENDERING
 // ============================================================================
 
-void printDayMaskShort(uint8_t mask) {
-  if (mask == MASK_DAILY) {
-    lcd.print(F("Daily  "));
-  } else if (mask == MASK_WEEKDAYS) {
-    lcd.print(F("Mon-Fri"));
-  } else if (mask == MASK_WEEKENDS) {
-    lcd.print(F("Sat-Sun"));
-  } else if (mask == 0) {
-    lcd.print(F("None   "));
-  } else {
-    for (uint8_t d = 0; d < 7; d++) {
-      lcd.print((mask & (1 << d)) ? DAY_SHORT[d] : '-');
-    }
-  }
-}
-
 void renderHomeScreen() {
   lcd.setCursor(0, 0);
   lcd.print(DAY_NAMES[softClock.dayOfWeek]);
@@ -711,7 +706,15 @@ void renderHomeScreen() {
 
   bool lowSupply = (store.inventory[0] <= LOW_SUPPLY_THRESHOLD) ||
                    (store.inventory[1] <= LOW_SUPPLY_THRESHOLD);
-  lcd.print(lowSupply ? F(" LOW") : F(" OK "));
+  if (lowSupply) {
+    lcd.print(F(" LOW"));
+  } else if (softClock.simSpeed == 60) {
+    lcd.print(F(" 60x"));
+  } else if (softClock.simSpeed == 10) {
+    lcd.print(F(" 10x"));
+  } else {
+    lcd.print(F(" OK "));
+  }
 
   lcd.setCursor(0, 1);
   lcd.print(F("C1:"));
@@ -751,6 +754,7 @@ void renderScreen() {
         case 2: lcd.print(F("3.Loosen Pills")); break;
         case 3: lcd.print(F("4.Pill Count  ")); break;
         case 4: lcd.print(F("5.Set Clock   ")); break;
+        case 5: lcd.print(F("6.Sim Speed   ")); break;
       }
       break;
 
@@ -835,7 +839,10 @@ void renderScreen() {
           break;
         case 5:
           lcd.print(F("Days : "));
-          printDayMaskShort(editSched.dayMask);
+          if (schedDayMode == 0)      lcd.print(F("Daily   "));
+          else if (schedDayMode == 1) lcd.print(F("Mon-Fri "));
+          else if (schedDayMode == 2) lcd.print(F("Sat-Sun "));
+          else                        lcd.print(F("Custom.."));
           break;
         case 6:
           lcd.print(F(">> SAVE SCHED <<"));
@@ -901,6 +908,15 @@ void renderScreen() {
       else                         lcd.print(F("Edit: MIN  OK=SV"));
       break;
 
+    case SCR_SIM_SPEED:
+      lcd.setCursor(0, 0);
+      lcd.print(F("Clock Sim Speed:"));
+      lcd.setCursor(0, 1);
+      if (softClock.simSpeed == 1)       lcd.print(F(">1x (Real Time) "));
+      else if (softClock.simSpeed == 10) lcd.print(F(">10x (1m = 6s)  "));
+      else                               lcd.print(F(">60x (1m = 1s)  "));
+      break;
+
     default:
       break;
   }
@@ -910,18 +926,11 @@ void renderScreen() {
 //  BUTTON NAVIGATION LOGIC
 // ============================================================================
 
-void cycleDayPreset(uint8_t& mask, int8_t dir) {
-  static const uint8_t presets[3] = {MASK_DAILY, MASK_WEEKDAYS, MASK_WEEKENDS};
-  int8_t idx = -1;
-  for (int8_t i = 0; i < 3; i++) {
-    if (mask == presets[i]) idx = i;
-  }
-  if (idx == -1) {
-    mask = (dir > 0) ? MASK_DAILY : MASK_WEEKENDS;
-  } else {
-    idx = (idx + dir + 3) % 3;
-    mask = presets[idx];
-  }
+uint8_t detectDayMode(uint8_t mask) {
+  if (mask == MASK_DAILY)    return 0;
+  if (mask == MASK_WEEKDAYS) return 1;
+  if (mask == MASK_WEEKENDS) return 2;
+  return 3; // Custom
 }
 
 void handleButton(ButtonId btn) {
@@ -975,6 +984,9 @@ void handleButton(ButtonId btn) {
             clockFieldIdx = 0;
             currentScreen = SCR_CLOCK_EDIT;
             break;
+          case 5:
+            currentScreen = SCR_SIM_SPEED;
+            break;
         }
       }
       screenDirty = true;
@@ -1022,6 +1034,7 @@ void handleButton(ButtonId btn) {
         currentScreen = SCR_MAIN_MENU;
       } else if (btn == BTN_SELECT) {
         editSched = store.schedules[selectedSchedIdx];
+        schedDayMode = detectDayMode(editSched.dayMask);
         schedFieldIdx = 0;
         currentScreen = SCR_SCHED_EDIT_FIELD;
       }
@@ -1041,7 +1054,10 @@ void handleButton(ButtonId btn) {
             else if (delta < 0 && editSched.quantity > 1)       editSched.quantity--;
             break;
           case 5:
-            cycleDayPreset(editSched.dayMask, delta);
+            schedDayMode = (schedDayMode + 4 + delta) % 4;
+            if (schedDayMode == 0)      editSched.dayMask = MASK_DAILY;
+            else if (schedDayMode == 1) editSched.dayMask = MASK_WEEKDAYS;
+            else if (schedDayMode == 2) editSched.dayMask = MASK_WEEKENDS;
             break;
           case 6:
             if (delta < 0) schedFieldIdx = 5;
@@ -1051,17 +1067,46 @@ void handleButton(ButtonId btn) {
         if (schedFieldIdx > 0) schedFieldIdx--;
         else currentScreen = SCR_SCHED_LIST;
       } else if (btn == BTN_SELECT) {
-        if (schedFieldIdx == 5) {
+        if (schedFieldIdx == 5 && schedDayMode == 3) {
+          // Only enter 7-day picker when user explicitly picks "Custom.."
           customDayCursor = 0;
           currentScreen = SCR_SCHED_EDIT_CUSTOM_DAYS;
         } else if (schedFieldIdx < 6) {
           schedFieldIdx++;
         } else {
+          // Save schedule to RAM & EEPROM and jump straight to Home!
           store.schedules[selectedSchedIdx] = editSched;
           lastTriggeredMin[selectedSchedIdx] = -1;
           saveSettings();
-          showStatusMessage(F("Schedule Saved!"), F("Stored in EEPROM"), 800);
-          currentScreen = SCR_SCHED_LIST;
+          Serial.print(F("[SCHED] Saved #"));
+          Serial.print(selectedSchedIdx + 1);
+          Serial.print(editSched.enabled ? F(" [ON] ") : F(" [OFF] "));
+          Serial.print(F("Cap "));
+          Serial.print(editSched.capsule + 1);
+          Serial.print(' ');
+          printTwoDigitsSerial(editSched.hour);
+          Serial.print(':');
+          printTwoDigitsSerial(editSched.minute);
+          Serial.print(F(" x"));
+          Serial.println(editSched.quantity);
+
+          lcd.clear();
+          lcd.setCursor(0, 0);
+          lcd.print(F("Sched #"));
+          lcd.print(selectedSchedIdx + 1);
+          lcd.print(F(" Saved!"));
+          lcd.setCursor(0, 1);
+          lcd.print('C');
+          lcd.print(editSched.capsule + 1);
+          lcd.print(' ');
+          printTwoDigits(editSched.hour);
+          lcd.print(':');
+          printTwoDigits(editSched.minute);
+          lcd.print(editSched.enabled ? F(" [ON]") : F(" [OFF]"));
+          delay(1100);
+          softClock.lastTickMs = millis();
+
+          currentScreen = SCR_HOME;
         }
       }
       screenDirty = true;
@@ -1155,6 +1200,18 @@ void handleButton(ButtonId btn) {
       }
       screenDirty = true;
       break;
+
+    case SCR_SIM_SPEED:
+      if (btn == BTN_UP || btn == BTN_DOWN) {
+        if (softClock.simSpeed == 1)       softClock.simSpeed = 10;
+        else if (softClock.simSpeed == 10) softClock.simSpeed = 60;
+        else                               softClock.simSpeed = 1;
+        softClock.lastTickMs = millis();
+      } else if (btn == BTN_SELECT || btn == BTN_BACK) {
+        currentScreen = SCR_HOME;
+      }
+      screenDirty = true;
+      break;
   }
 }
 
@@ -1167,6 +1224,7 @@ void printHelpToSerial() {
   Serial.println(F("  DISP <cap 1-2> <qty>       : Dispense pills (e.g. DISP 1 2)"));
   Serial.println(F("  LOOSEN <cap 1-2>           : Aggressive CW/CCW loosen (e.g. LOOSEN 1)"));
   Serial.println(F("  TIME <dow 0-6> <h> <m> [s] : Jump clock (e.g. TIME 1 8 0 55)"));
+  Serial.println(F("  SPEED <1|10|60>            : Clock speed (60 = 1 sim min/sec!)"));
   Serial.println(F("  SCHED <id 1-4> <on> <cap> <h> <m> <qty> <mask>"));
   Serial.println(F("                             : Set schedule (mask 127=Daily, 62=Mon-Fri)"));
   Serial.println(F("  INV <cap 1-2> <count>      : Set pill count"));
@@ -1184,7 +1242,9 @@ void printStatusToSerial() {
   printTwoDigitsSerial(softClock.minute);
   Serial.print(':');
   printTwoDigitsSerial(softClock.second);
-  Serial.println();
+  Serial.print(F(" ("));
+  Serial.print(softClock.simSpeed);
+  Serial.println(F("x)"));
 
   Serial.print(F("Inventory -> Cap 1: "));
   Serial.print(store.inventory[0]);
@@ -1246,6 +1306,18 @@ void processSerialCommand(char* cmd) {
     if (sscanf(cmd + 6, "%d", &cap) == 1) {
       cap = constrain(cap, 1, NUM_CAPSULES);
       loosenCapsule((uint8_t)(cap - 1));
+    }
+  } else if (strncasecmp(cmd, "SPEED", 5) == 0) {
+    int spd = 1;
+    if (sscanf(cmd + 5, "%d", &spd) == 1) {
+      if (spd >= 60)      softClock.simSpeed = 60;
+      else if (spd >= 10) softClock.simSpeed = 10;
+      else                softClock.simSpeed = 1;
+      softClock.lastTickMs = millis();
+      Serial.print(F("[OK] Sim speed = "));
+      Serial.print(softClock.simSpeed);
+      Serial.println('x');
+      screenDirty = true;
     }
   } else if (strncasecmp(cmd, "TIME", 4) == 0) {
     int dow = 1, h = 8, m = 0, s = 0;
@@ -1349,7 +1421,8 @@ void loop() {
 
   checkSchedules();
 
-  if (currentScreen == SCR_HOME && (millis() - lastClockRedrawMs >= 1000UL)) {
+  unsigned long redrawInterval = (softClock.simSpeed > 1) ? 200UL : 1000UL;
+  if (currentScreen == SCR_HOME && (millis() - lastClockRedrawMs >= redrawInterval)) {
     lastClockRedrawMs = millis();
     renderHomeScreen();
   } else {
