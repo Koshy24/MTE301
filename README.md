@@ -4,17 +4,6 @@
 **Institution:** Toronto Metropolitan University (TMU)  
 **Live Wokwi Simulation:** https://wokwi.com/projects/481970440293954561
 
----
-
-## Team Members
-| Name | Student Number |
-|---|---|
-| Aaryan Jain | 501375705 |
-| Kosh Kohli | 501362373 |
-| Andy Lam | 501257466 |
-| Haroon Usman | 501358850 |
-
----
 
 ## Project Overview
 Nearly 40% of senior citizens in Canada take at least one prescription medication (CIHI, 2022). Standard pill bottles can be difficult to open and handle, while traditional weekly pill organizers require tediously sorting individual pills into compartments by hand.
