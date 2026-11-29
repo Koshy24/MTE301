@@ -1,34 +1,19 @@
 /*
  * ============================================================================
- *  PILL SORTING DISPENSER - 2-CAPSULE WOKWI ARDUINO UNO R3 SIMULATION
+ *  PILL SORTING DISPENSER - 2-CAPSULE ARDUINO UNO R3 (WOKWI SIMULATION)
+ *  Course: MTE301 - Programming for Mechatronics (Toronto Metropolitan Univ.)
  * ============================================================================
- *  Wokwi Hardware (pre-wired in diagram.json):
+ *  Wokwi Hardware (wired in diagram.json):
  *    - 1x Arduino Uno R3 (wokwi-arduino-uno)
  *    - 2x Stepper Motors (Capsule 1 & Capsule 2) via A4988 STEP/DIR Drivers
- *    - 1x IR Pill Sensor on Pin D2 (INT0) — simulated with yellow "IR PILL"
- *         button (click button or press 'P' as a pill drops through the chute)
- *    - 1x 16x2 I2C LCD (SDA=A4, SCL=A5, addr 0x27)
+ *    - 1x IR Pill Sensor on Pin D2 (INT0) - simulated with yellow "IR PILL"
+ *         button (click button or press 'P' when a pill drops)
+ *    - 1x 16x2 I2C LCD (SDA=A4, SCL=A5, address 0x27)
  *    - 5x Interface Pushbuttons: UP, DOWN, OK, BACK, MANUAL
  *         (Keyboard shortcuts: ArrowUp, ArrowDown, Enter, Escape, M)
  *
- *  Wokwi Library (libraries.txt):
+ *  Library Required (libraries.txt):
  *    - LiquidCrystal I2C
- *
- *  Features:
- *    1. Interactive LCD Menu:
- *       - 1. Manual Dispense (Capsule 1, Capsule 2, or Both + Qty 1..10)
- *       - 2. Set Schedule (4 schedules: ON/OFF, Capsule, HH:MM, Qty,
- *            Daily / Mon-Fri / Sat-Sun / Custom S-M-T-W-T-F-S days)
- *       - 3. Loosen Pills (aggressive CW <-> CCW shaking to clear jams)
- *       - 4. Pill Count (inventory 0..200, auto-decrements, LOW warning <= 14)
- *       - 5. Set Clock (Day + HH:MM for built-in millis() software clock)
- *       - 6. Sim Speed (1x Real / 10x Fast / 60x Demo to test schedules fast!)
- *    2. Motor & IR Verification:
- *       - Motor spins once per pill requested (200 steps = 360 deg).
- *       - If IR sensor does NOT detect a pill coming out, motor automatically
- *         spins ONCE MORE to retry.
- *       - Aggressive CW <-> CCW loosen function available from menu & Serial.
- *    3. EEPROM persistence + Serial Monitor commands (115200 baud).
  * ============================================================================
  */
 
@@ -37,483 +22,529 @@
 #include <LiquidCrystal_I2C.h>
 
 // ============================================================================
-//  CONFIGURATION & PINOUT (MATCHES diagram.json)
+//  CONSTANTS & PIN ASSIGNMENTS (Matches diagram.json)
 // ============================================================================
 
-#define NUM_CAPSULES            2
-#define NUM_SCHEDULES           4
-#define MAX_DOSE_QTY            10
-#define MAX_INVENTORY           200
-#define LOW_SUPPLY_THRESHOLD    14
+const int kNumCapsules         = 2;
+const int kNumSchedules        = 4;
+const int kMaxDoseQty          = 10;
+const int kMaxInventory        = 200;
+const int kLowSupplyThreshold  = 14;
 
-// I2C LCD (16x2 default; change to 20 and 4 if using wokwi-lcd2004)
-#define LCD_I2C_ADDR            0x27
-#define LCD_COLS                16
-#define LCD_ROWS                2
+// I2C LCD Settings (16 columns x 2 rows)
+const int kLcdI2cAddr          = 0x27;
+const int kLcdCols             = 16;
+const int kLcdRows             = 2;
 
-// Stepper Motor 1 (Capsule 1) -> A4988 #1
-#define M1_STEP_PIN             4
-#define M1_DIR_PIN              5
+// Stepper Motor Pins (A4988 STEP & DIR)
+const int kM1StepPin           = 4;   // Capsule 1 STEP
+const int kM1DirPin            = 5;   // Capsule 1 DIR
+const int kM2StepPin           = 6;   // Capsule 2 STEP
+const int kM2DirPin            = 7;   // Capsule 2 DIR
 
-// Stepper Motor 2 (Capsule 2) -> A4988 #2
-#define M2_STEP_PIN             6
-#define M2_DIR_PIN              7
+// Stepper Motion Settings
+const int kStepsPerDispense           = 200;  // 200 steps = 1 full 360-deg spin
+const unsigned int kDispenseStepUs    = 8000; // ~1.6 s per spin in Wokwi
 
-// Stepper Motion Tuning (tuned for clearly visible animation in Wokwi)
-#define STEPS_PER_DISPENSE      200   // 200 steps = 1 full 360-deg revolution
-#define DISPENSE_STEP_DELAY_US  8000  // ~1.6s per full revolution in Wokwi
+// Aggressive CW/CCW Pill-Loosening ("Unjam") Settings
+const int kLoosenCycles               = 6;    // Back-and-forth burst count
+const int kLoosenSweepSteps           = 45;   // ~81 deg per burst
+const unsigned int kLoosenStepUs      = 3000; // Faster, punchy speed
+const unsigned long kLoosenPauseMs    = 40;   // Brief reversal pause
 
-// Aggressive CW/CCW Pill-Loosening ("Unjam") Tuning
-#define LOOSEN_CYCLES           6     // Number of aggressive CW/CCW oscillations
-#define LOOSEN_SWEEP_STEPS      45    // Sharp sweep angle (~81 deg)
-#define LOOSEN_STEP_DELAY_US    3000  // Fast, punchy shaking speed
-#define LOOSEN_DIR_PAUSE_MS     40    // Brief reversal pause
+// Retry Setting when IR Sensor Misses a Pill
+const int kMaxRetrySpins              = 1;
 
-// Automatic retry count when IR sensor doesn't detect a pill
-#define MAX_RETRY_SPINS         1
+// IR Sensor (Shared Chute) on Hardware Interrupt Pin D2
+const int kIrSensorPin                = 2;
+const bool kIrActiveLow               = true; // LOW when beam is broken
+const unsigned long kIrDebounceMs     = 40;
+const unsigned long kPillDropWaitMs   = 1800; // Window to detect falling pill
 
-// IR Sensor (shared chute) on Pin D2 (hardware interrupt INT0)
-#define IR_SENSOR_PIN           2
-#define IR_ACTIVE_LOW           true  // LOW when IR pill button/beam triggers
-#define IR_DEBOUNCE_MS          40
-#define PILL_DROP_WAIT_MS       1800  // Time after spin to click IR PILL in Wokwi
+// Navigation Pushbutton Pins (wired to GND with INPUT_PULLUP)
+const int kBtnUpPin                   = A0;   // Key: ArrowUp
+const int kBtnDownPin                 = A1;   // Key: ArrowDown
+const int kBtnSelectPin               = A2;   // Key: Enter
+const int kBtnBackPin                 = A3;   // Key: Escape
+const int kBtnManualPin               = 3;    // Key: M
+const unsigned long kBtnDebounceMs    = 40;
 
-// Interface Pushbuttons (wired to GND, internal pull-ups enabled)
-#define BTN_UP_PIN              A0    // Keyboard: ArrowUp
-#define BTN_DOWN_PIN            A1    // Keyboard: ArrowDown
-#define BTN_SELECT_PIN          A2    // Keyboard: Enter
-#define BTN_BACK_PIN            A3    // Keyboard: Escape
-#define BTN_MANUAL_PIN          3     // Keyboard: M
-#define BTN_DEBOUNCE_MS         40
+const long kSerialBaud                = 115200;
+const unsigned int kEepromMagic       = 0x5046;
 
-#define SERIAL_BAUD             115200
+// Weekly Schedule Bitmasks (Bit 0 = Sun, 1 = Mon ... 6 = Sat)
+const unsigned char kMaskDaily        = 0x7F; // 0b01111111 (All 7 days)
+const unsigned char kMaskWeekdays     = 0x3E; // 0b00111110 (Mon-Fri)
+const unsigned char kMaskWeekends     = 0x41; // 0b01000001 (Sun, Sat)
+
+const char kDayNames[7][4] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+const char kDayShort[7]    = {'S', 'M', 'T', 'W', 'T', 'F', 'S'};
 
 // ============================================================================
-//  A4988 STEPPER MOTOR DRIVER CLASS
+//  ENUMERATIONS (Scoped enum class)
 // ============================================================================
 
-class StepperA4988 {
+enum class EButton {
+  kNone = 0,
+  kUp,
+  kDown,
+  kSelect,
+  kBack,
+  kManual
+};
+
+enum class EScreen {
+  kHome = 0,
+  kMainMenu,
+  kManualCap,
+  kManualQty,
+  kManualConfirm,
+  kSchedList,
+  kSchedEditField,
+  kSchedEditCustomDays,
+  kLoosenSelect,
+  kInvSelect,
+  kInvEdit,
+  kClockEdit,
+  kSimSpeed
+};
+
+// ============================================================================
+//  OOP CLASSES: STEPPER MOTOR DRIVER & DEBOUNCED BUTTON
+// ============================================================================
+
+class TStepperDriver {
+private:
+  int fStepPin;
+  int fDirPin;
+
 public:
-  StepperA4988(uint8_t stepPin, uint8_t dirPin)
-      : _stepPin(stepPin), _dirPin(dirPin) {}
+  TStepperDriver(int stepPin, int dirPin)
+      : fStepPin(stepPin), fDirPin(dirPin) {}
 
-  void begin() {
-    pinMode(_stepPin, OUTPUT);
-    pinMode(_dirPin, OUTPUT);
-    digitalWrite(_stepPin, LOW);
-    digitalWrite(_dirPin, HIGH);
+  void Begin() {
+    pinMode(fStepPin, OUTPUT);
+    pinMode(fDirPin, OUTPUT);
+    digitalWrite(fStepPin, LOW);
+    digitalWrite(fDirPin, HIGH);
   }
 
-  // Single step: dir = +1 (CW) or -1 (CCW)
-  void stepOne(int8_t dir, unsigned int stepDelayUs) {
-    digitalWrite(_dirPin, (dir >= 0) ? HIGH : LOW);
-    digitalWrite(_stepPin, HIGH);
+  // Advance motor by 1 step: dir > 0 is CW, dir < 0 is CCW
+  void StepOne(int dir, unsigned int stepDelayUs) {
+    digitalWrite(fDirPin, (dir >= 0) ? HIGH : LOW);
+    digitalWrite(fStepPin, HIGH);
     delayMicroseconds(stepDelayUs / 2);
-    digitalWrite(_stepPin, LOW);
+    digitalWrite(fStepPin, LOW);
     delayMicroseconds(stepDelayUs / 2);
   }
 
-  // Move N steps (positive = CW, negative = CCW)
-  void moveSteps(int steps, unsigned int stepDelayUs) {
-    int8_t dir = (steps >= 0) ? 1 : -1;
+  // Move motor by a signed number of steps (positive = CW, negative = CCW)
+  void MoveSteps(int steps, unsigned int stepDelayUs) {
+    int dir = (steps >= 0) ? 1 : -1;
     int count = abs(steps);
-    digitalWrite(_dirPin, (dir >= 0) ? HIGH : LOW);
-    for (int i = 0; i < count; i++) {
-      digitalWrite(_stepPin, HIGH);
+    digitalWrite(fDirPin, (dir >= 0) ? HIGH : LOW);
+
+    for (int i = 0; i < count; ++i) {
+      digitalWrite(fStepPin, HIGH);
       delayMicroseconds(stepDelayUs / 2);
-      digitalWrite(_stepPin, LOW);
+      digitalWrite(fStepPin, LOW);
       delayMicroseconds(stepDelayUs / 2);
     }
   }
 
-  // Aggressively oscillate CW and CCW to break up clumped/jammed pills
-  void loosenPills(uint8_t cycles, int sweepSteps, unsigned int stepDelayUs,
-                   unsigned int dirPauseMs) {
-    for (uint8_t c = 0; c < cycles; c++) {
+  // Aggressively oscillate CW and CCW to break up bridged or jammed pills
+  void LoosenPills(int cycles, int sweepSteps, unsigned int stepDelayUs,
+                   unsigned long pauseMs) {
+    for (int c = 0; c < cycles; ++c) {
       int currentSweep = (c % 2 == 0) ? sweepSteps : (sweepSteps + sweepSteps / 2);
 
       // Aggressive clockwise burst
-      moveSteps(currentSweep, stepDelayUs);
-      delay(dirPauseMs);
+      MoveSteps(currentSweep, stepDelayUs);
+      delay(pauseMs);
 
       // Aggressive counter-clockwise burst (slightly further to jolt pills)
-      moveSteps(-(currentSweep + 8), stepDelayUs);
-      delay(dirPauseMs);
+      MoveSteps(-(currentSweep + 8), stepDelayUs);
+      delay(pauseMs);
 
-      // Snap back to keep overall position centered
-      moveSteps(8, stepDelayUs);
+      // Snap back to keep disc centered
+      MoveSteps(8, stepDelayUs);
     }
   }
+};
 
+class TButton {
 private:
-  uint8_t _stepPin;
-  uint8_t _dirPin;
+  int fPin;
+  EButton fId;
+  bool fLastReading;
+  bool fStableState;
+  unsigned long fLastChangeMs;
+
+public:
+  TButton(int pin, EButton id)
+      : fPin(pin),
+        fId(id),
+        fLastReading(HIGH),
+        fStableState(HIGH),
+        fLastChangeMs(0) {}
+
+  void Begin() {
+    pinMode(fPin, INPUT_PULLUP);
+  }
+
+  EButton GetId() const {
+    return fId;
+  }
+
+  // Non-blocking debounce check; returns true once per button press
+  bool WasPressed(unsigned long nowMs) {
+    bool reading = digitalRead(fPin);
+    if (reading != fLastReading) {
+      fLastChangeMs = nowMs;
+      fLastReading = reading;
+    }
+    if ((nowMs - fLastChangeMs) >= kBtnDebounceMs) {
+      if (reading != fStableState) {
+        fStableState = reading;
+        if (reading == LOW) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 };
 
 // ============================================================================
-//  DATA STRUCTURES & PERSISTENT STORAGE
+//  DATA STRUCTURES (SCHEDULES, EEPROM STORAGE, SOFTWARE CLOCK)
 // ============================================================================
 
-struct Schedule {
-  uint8_t enabled;       // 0 = OFF, 1 = ON
-  uint8_t capsule;       // 0 = Capsule 1, 1 = Capsule 2
-  uint8_t hour;          // 0..23
-  uint8_t minute;        // 0..59
-  uint8_t quantity;      // 1..MAX_DOSE_QTY
-  uint8_t dayMask;       // Bit 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
+struct TSchedule {
+  bool fEnabled;            // false = OFF, true = ON
+  unsigned char fCapsule;   // 0 = Capsule 1, 1 = Capsule 2
+  unsigned char fHour;      // 0..23
+  unsigned char fMinute;    // 0..59
+  unsigned char fQuantity;  // 1..kMaxDoseQty
+  unsigned char fDayMask;   // Bit 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
 };
 
-struct SavedData {
-  uint16_t magic;
-  uint16_t inventory[NUM_CAPSULES];
-  Schedule schedules[NUM_SCHEDULES];
-  uint8_t  checksum;
+struct TSavedData {
+  unsigned int fMagic;
+  int fInventory[kNumCapsules];
+  TSchedule fSchedules[kNumSchedules];
+  unsigned char fChecksum;
 };
 
-static const uint16_t EEPROM_MAGIC = 0x5046;
-
-const char DAY_NAMES[7][4] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-const char DAY_SHORT[7]    = {'S', 'M', 'T', 'W', 'T', 'F', 'S'};
-
-static const uint8_t MASK_DAILY    = 0x7F; // Sun..Sat
-static const uint8_t MASK_WEEKDAYS = 0x3E; // Mon..Fri
-static const uint8_t MASK_WEEKENDS = 0x41; // Sun, Sat
-
-// ============================================================================
-//  HARDWARE OBJECTS & GLOBAL STATE
-// ============================================================================
-
-LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLS, LCD_ROWS);
-
-StepperA4988 motors[NUM_CAPSULES] = {
-  StepperA4988(M1_STEP_PIN, M1_DIR_PIN),
-  StepperA4988(M2_STEP_PIN, M2_DIR_PIN)
+struct TSoftClock {
+  int fDayOfWeek;           // 0 = Sun .. 6 = Sat
+  int fHour;                // 0..23
+  int fMinute;              // 0..59
+  int fSecond;              // 0..59
+  int fSimSpeed;            // 1 (real time), 10 (fast), or 60 (1 min/sec)
+  unsigned long fLastTickMs;
 };
 
-SavedData store;
-
-// Built-in millis() software clock (starts MON 08:00:00)
-// simSpeed: 1 = Real time (1s/s), 10 = Fast (10s/s), 60 = Demo (1 min/s)
-struct SoftClock {
-  uint8_t dayOfWeek;     // 0=Sun .. 6=Sat
-  uint8_t hour;          // 0..23
-  uint8_t minute;        // 0..59
-  uint8_t second;        // 0..59
-  uint8_t simSpeed;      // 1, 10, or 60
-  unsigned long lastTickMs;
-} softClock = {1, 8, 0, 0, 1, 0};
-
-int16_t lastTriggeredMin[NUM_SCHEDULES] = {-1, -1, -1, -1};
-
-// IR sensor hardware interrupt flags
-volatile bool irArmed = false;
-volatile bool irPillDetected = false;
-volatile unsigned long irLastTriggerMs = 0;
-
 // ============================================================================
-//  BUTTON HANDLING
+//  GLOBAL OBJECTS & SYSTEM STATE
 // ============================================================================
 
-enum ButtonId : uint8_t {
-  BTN_NONE = 0,
-  BTN_UP,
-  BTN_DOWN,
-  BTN_SELECT,
-  BTN_BACK,
-  BTN_MANUAL
+LiquidCrystal_I2C gLcd(kLcdI2cAddr, kLcdCols, kLcdRows);
+
+TStepperDriver gMotors[kNumCapsules] = {
+  TStepperDriver(kM1StepPin, kM1DirPin),
+  TStepperDriver(kM2StepPin, kM2DirPin)
 };
 
-struct ButtonState {
-  uint8_t pin;
-  bool lastReading;
-  bool stableState;
-  unsigned long lastChangeMs;
+TButton gButtons[5] = {
+  TButton(kBtnUpPin,     EButton::kUp),
+  TButton(kBtnDownPin,   EButton::kDown),
+  TButton(kBtnSelectPin, EButton::kSelect),
+  TButton(kBtnBackPin,   EButton::kBack),
+  TButton(kBtnManualPin, EButton::kManual)
 };
 
-ButtonState buttons[5] = {
-  {BTN_UP_PIN,     HIGH, HIGH, 0},
-  {BTN_DOWN_PIN,   HIGH, HIGH, 0},
-  {BTN_SELECT_PIN, HIGH, HIGH, 0},
-  {BTN_BACK_PIN,   HIGH, HIGH, 0},
-  {BTN_MANUAL_PIN, HIGH, HIGH, 0}
-};
+TSavedData gStore {};
+TSoftClock gClock = {1, 8, 0, 0, 1, 0}; // Starts MON 08:00:00 at 1x speed
+int gLastTriggeredMin[kNumSchedules] = {-1, -1, -1, -1};
 
-ButtonId serialInjectedBtn = BTN_NONE;
+// Volatile flags shared with the IR hardware interrupt handler
+volatile bool gIrArmed = false;
+volatile bool gIrPillDetected = false;
+volatile unsigned long gIrLastTriggerMs = 0;
 
-// ============================================================================
-//  UI / MENU STATE MACHINE
-// ============================================================================
+// Virtual button pressed from Serial Monitor
+EButton gSerialBtn = EButton::kNone;
 
-enum ScreenState : uint8_t {
-  SCR_HOME = 0,
-  SCR_MAIN_MENU,
-  SCR_MANUAL_CAP,
-  SCR_MANUAL_QTY,
-  SCR_MANUAL_CONFIRM,
-  SCR_SCHED_LIST,
-  SCR_SCHED_EDIT_FIELD,
-  SCR_SCHED_EDIT_CUSTOM_DAYS,
-  SCR_LOOSEN_SELECT,
-  SCR_INV_SELECT,
-  SCR_INV_EDIT,
-  SCR_CLOCK_EDIT,
-  SCR_SIM_SPEED
-};
+// Menu & Editor State
+EScreen gCurrentScreen = EScreen::kHome;
+bool gScreenDirty = true;
+unsigned long gLastClockRedrawMs = 0;
 
-ScreenState currentScreen = SCR_HOME;
-bool screenDirty = true;
-unsigned long lastClockRedrawMs = 0;
+int gMainMenuIdx = 0;
+const int kMainMenuCount = 6;
 
-uint8_t mainMenuIdx = 0;
-static const uint8_t MAIN_MENU_COUNT = 6;
+int gManualCapChoice = 0; // 0 = Cap 1, 1 = Cap 2, 2 = Both
+int gManualQty = 1;
 
-uint8_t manualCapChoice = 0; // 0=Cap 1, 1=Cap 2, 2=Both
-uint8_t manualQty = 1;
+int gSelectedSchedIdx = 0;
+int gSchedFieldIdx = 0;   // 0=State, 1=Cap, 2=Hour, 3=Min, 4=Qty, 5=Days, 6=Save
+int gSchedDayMode = 0;    // 0=Daily, 1=Mon-Fri, 2=Sat-Sun, 3=Custom
+int gCustomDayCursor = 0;
+TSchedule gEditSched {};
 
-uint8_t selectedSchedIdx = 0;
-uint8_t schedFieldIdx = 0;   // 0=ON/OFF, 1=Cap, 2=Hour, 3=Min, 4=Qty, 5=Days, 6=Save
-uint8_t schedDayMode = 0;    // 0=Daily, 1=Mon-Fri, 2=Sat-Sun, 3=Custom...
-uint8_t customDayCursor = 0;
-Schedule editSched;
+int gLoosenChoice = 0;    // 0 = Cap 1, 1 = Cap 2, 2 = Both
+int gInvCapIdx = 0;
+int gInvEditVal = 30;
 
-uint8_t loosenChoice = 0;    // 0=Cap 1, 1=Cap 2, 2=Both
-uint8_t invCapIdx = 0;
-int16_t invEditVal = 30;
-
-uint8_t clockFieldIdx = 0;   // 0=Day, 1=Hour, 2=Min
-uint8_t editDay = 1, editHour = 8, editMin = 0;
-
-char serialBuf[44];
-uint8_t serialBufIdx = 0;
+int gClockFieldIdx = 0;   // 0=Day, 1=Hour, 2=Min
+int gEditDay = 1;
+int gEditHour = 8;
+int gEditMin = 0;
 
 // ============================================================================
-//  FORWARD DECLARATIONS
-// ============================================================================
-void updateSoftClock();
-void checkSchedules();
-bool dispenseSinglePill(uint8_t capsuleIdx);
-uint8_t dispensePills(uint8_t capsuleIdx, uint8_t qty, const char* reason);
-void loosenCapsule(uint8_t capsuleIdx);
-void loadSettings();
-void saveSettings();
-void renderScreen();
-void handleButton(ButtonId btn);
-void pollSerial();
-void printStatusToSerial();
-
-// ============================================================================
-//  IR SENSOR INTERRUPT SERVICE ROUTINE (PIN D2 / INT0)
+//  FUNCTION PROTOTYPES
 // ============================================================================
 
-void onIrSensorInterrupt() {
-  if (!irArmed) return;
+void UpdateSoftClock();
+void CheckSchedules();
+bool DispenseSinglePill(int capsuleIdx);
+int  DispensePills(int capsuleIdx, int qty, const char * reason);
+void LoosenCapsule(int capsuleIdx);
+void LoadSettings();
+void SaveSettings();
+void RenderScreen();
+void HandleButton(EButton btn);
+void PollSerial();
+void PrintStatusToSerial();
+
+// ============================================================================
+//  IR SENSOR INTERRUPT (PIN D2 / INT0)
+// ============================================================================
+
+void OnIrSensorInterrupt() {
+  if (!gIrArmed) {
+    return;
+  }
 
   unsigned long now = millis();
-  if (now - irLastTriggerMs < IR_DEBOUNCE_MS) return;
+  if (now - gIrLastTriggerMs < kIrDebounceMs) {
+    return;
+  }
 
-  bool pinState = digitalRead(IR_SENSOR_PIN);
-  bool active = IR_ACTIVE_LOW ? (pinState == LOW) : (pinState == HIGH);
+  bool pinState = digitalRead(kIrSensorPin);
+  bool active = kIrActiveLow ? (pinState == LOW) : (pinState == HIGH);
   if (active) {
-    irLastTriggerMs = now;
-    irPillDetected = true;
+    gIrLastTriggerMs = now;
+    gIrPillDetected = true;
   }
 }
 
-void armIrSensor() {
+void ArmIrSensor() {
   noInterrupts();
-  irPillDetected = false;
-  irLastTriggerMs = 0;
-  irArmed = true;
+  gIrPillDetected = false;
+  gIrLastTriggerMs = 0;
+  gIrArmed = true;
   interrupts();
 }
 
-void disarmIrSensor() {
+void DisarmIrSensor() {
   noInterrupts();
-  irArmed = false;
+  gIrArmed = false;
   interrupts();
 }
 
-bool checkIrDetected() {
+bool CheckIrDetected() {
   noInterrupts();
-  bool detected = irPillDetected;
+  bool detected = gIrPillDetected;
   interrupts();
   return detected;
 }
 
 // ============================================================================
-//  LCD HELPER UTILITIES
+//  DISPLAY HELPER FUNCTIONS
 // ============================================================================
 
-void printTwoDigits(uint8_t val) {
-  if (val < 10) lcd.print('0');
-  lcd.print(val);
+void PrintTwoDigitsLcd(int val) {
+  if (val < 10) {
+    gLcd.print('0');
+  }
+  gLcd.print(val);
 }
 
-void printTwoDigitsSerial(uint8_t val) {
-  if (val < 10) Serial.print('0');
+void PrintTwoDigitsSerial(int val) {
+  if (val < 10) {
+    Serial.print('0');
+  }
   Serial.print(val);
 }
 
-void showStatusMessage(const __FlashStringHelper* line1,
-                       const __FlashStringHelper* line2,
-                       uint16_t holdMs) {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  if (line2 != nullptr && LCD_ROWS >= 2) {
-    lcd.setCursor(0, 1);
-    lcd.print(line2);
+void ShowStatusMessage(const char * line1, const char * line2, unsigned long holdMs) {
+  gLcd.clear();
+  gLcd.setCursor(0, 0);
+  gLcd.print(line1);
+  if (line2 != nullptr) {
+    gLcd.setCursor(0, 1);
+    gLcd.print(line2);
   }
   if (holdMs > 0) {
     delay(holdMs);
-    softClock.lastTickMs = millis();
+    gClock.fLastTickMs = millis();
   }
 }
 
 // ============================================================================
-//  EEPROM PERSISTENCE
+//  EEPROM PERSISTENCE (WITH SIMPLE XOR CHECKSUM)
 // ============================================================================
 
-uint8_t computeChecksum(const SavedData& data) {
-  const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&data);
-  uint8_t sum = 0;
-  for (size_t i = 0; i < sizeof(SavedData) - 1; i++) {
-    sum ^= ptr[i];
+unsigned char ComputeChecksum(const TSavedData & data) {
+  unsigned char sum = static_cast<unsigned char>(data.fMagic ^ (data.fMagic >> 8));
+  for (int i = 0; i < kNumCapsules; ++i) {
+    sum ^= static_cast<unsigned char>(data.fInventory[i]);
+  }
+  for (int i = 0; i < kNumSchedules; ++i) {
+    const TSchedule & sc = data.fSchedules[i];
+    sum ^= static_cast<unsigned char>(sc.fEnabled);
+    sum ^= sc.fCapsule;
+    sum ^= sc.fHour;
+    sum ^= sc.fMinute;
+    sum ^= sc.fQuantity;
+    sum ^= sc.fDayMask;
   }
   return sum;
 }
 
-void initDefaultSettings() {
-  store.magic = EEPROM_MAGIC;
-  store.inventory[0] = 30;
-  store.inventory[1] = 30;
+void InitDefaultSettings() {
+  gStore.fMagic = kEepromMagic;
+  gStore.fInventory[0] = 30;
+  gStore.fInventory[1] = 30;
 
-  // Schedule 1: Capsule 1, Daily at 08:01, 1 pill (ON by default for quick demo!)
-  store.schedules[0] = {1, 0, 8,  1, 1, MASK_DAILY};
-  // Schedule 2: Capsule 2, Daily at 08:02, 2 pills (OFF until enabled)
-  store.schedules[1] = {0, 1, 8,  2, 2, MASK_DAILY};
-  // Schedule 3: Capsule 1, Weekdays (Mon-Fri) at 20:00, 1 pill
-  store.schedules[2] = {0, 0, 20, 0, 1, MASK_WEEKDAYS};
-  // Schedule 4: Capsule 2, Weekly (Mon only) at 20:00, 1 pill
-  store.schedules[3] = {0, 1, 20, 0, 1, (uint8_t)(1 << 1)};
+  // Schedule #1: Capsule 1, Daily at 08:01, 1 pill (ON for easy demo)
+  gStore.fSchedules[0] = {true,  0, 8,  1, 1, kMaskDaily};
+  // Schedule #2: Capsule 2, Daily at 08:02, 2 pills
+  gStore.fSchedules[1] = {false, 1, 8,  2, 2, kMaskDaily};
+  // Schedule #3: Capsule 1, Weekdays (Mon-Fri) at 20:00, 1 pill
+  gStore.fSchedules[2] = {false, 0, 20, 0, 1, kMaskWeekdays};
+  // Schedule #4: Capsule 2, Weekly (Monday only) at 20:00, 1 pill
+  gStore.fSchedules[3] = {false, 1, 20, 0, 1, static_cast<unsigned char>(1 << 1)};
 
-  store.checksum = computeChecksum(store);
+  gStore.fChecksum = ComputeChecksum(gStore);
 }
 
-void loadSettings() {
-  EEPROM.get(0, store);
-  if (store.magic != EEPROM_MAGIC || store.checksum != computeChecksum(store)) {
-    initDefaultSettings();
-    saveSettings();
+void LoadSettings() {
+  EEPROM.get(0, gStore);
+  if (gStore.fMagic != kEepromMagic || gStore.fChecksum != ComputeChecksum(gStore)) {
+    InitDefaultSettings();
+    SaveSettings();
     Serial.println(F("[EEPROM] Initialized default 2-capsule settings."));
   } else {
     Serial.println(F("[EEPROM] Loaded saved schedules and pill counts."));
   }
 }
 
-void saveSettings() {
-  store.magic = EEPROM_MAGIC;
-  store.checksum = computeChecksum(store);
-  EEPROM.put(0, store);
+void SaveSettings() {
+  gStore.fMagic = kEepromMagic;
+  gStore.fChecksum = ComputeChecksum(gStore);
+  EEPROM.put(0, gStore);
 }
 
 // ============================================================================
-//  SOFTWARE CLOCK (SUPPORTS 1x, 10x, 60x SIM SPEED FOR EASY WOKWI DEMOS)
+//  SOFTWARE CLOCK (MILLIS-BASED, SUPPORTS 1x / 10x / 60x SIM SPEED)
 // ============================================================================
 
-void updateSoftClock() {
-  unsigned long msPerSimSec = 1000UL / softClock.simSpeed;
-  if (msPerSimSec < 10UL) msPerSimSec = 10UL;
+void UpdateSoftClock() {
+  unsigned long msPerSimSec = 1000UL / static_cast<unsigned long>(gClock.fSimSpeed);
+  if (msPerSimSec < 10UL) {
+    msPerSimSec = 10UL;
+  }
 
   unsigned long now = millis();
-  // Advance at most 60 simulated seconds per call so we never skip over a minute
-  uint8_t maxSteps = 60;
-  while ((now - softClock.lastTickMs >= msPerSimSec) && maxSteps > 0) {
-    softClock.lastTickMs += msPerSimSec;
-    maxSteps--;
-    softClock.second++;
-    if (softClock.second >= 60) {
-      softClock.second = 0;
-      softClock.minute++;
-      if (softClock.minute >= 60) {
-        softClock.minute = 0;
-        softClock.hour++;
-        if (softClock.hour >= 24) {
-          softClock.hour = 0;
-          softClock.dayOfWeek = (softClock.dayOfWeek + 1) % 7;
+  int maxSteps = 60;
+  while ((now - gClock.fLastTickMs >= msPerSimSec) && maxSteps > 0) {
+    gClock.fLastTickMs += msPerSimSec;
+    --maxSteps;
+    ++gClock.fSecond;
+
+    if (gClock.fSecond >= 60) {
+      gClock.fSecond = 0;
+      ++gClock.fMinute;
+      if (gClock.fMinute >= 60) {
+        gClock.fMinute = 0;
+        ++gClock.fHour;
+        if (gClock.fHour >= 24) {
+          gClock.fHour = 0;
+          gClock.fDayOfWeek = (gClock.fDayOfWeek + 1) % 7;
         }
       }
-      // Return right on a new minute so checkSchedules() runs immediately!
+      // Pause right on a new minute so CheckSchedules() never skips a minute
       break;
     }
   }
 }
 
 // ============================================================================
-//  MOTOR CONTROL & DISPENSING ENGINE
+//  MOTOR CONTROL & DISPENSING LOGIC
 // ============================================================================
 
-// Spins motor once while monitoring IR sensor, then waits briefly for pill drop.
-bool spinOnceAndCheckIr(uint8_t capsuleIdx) {
-  armIrSensor();
+// Spins motor once and checks if IR sensor detects a pill coming out
+bool SpinOnceAndCheckIr(int capsuleIdx) {
+  ArmIrSensor();
 
-  // Spin motor ONE full dispense cycle (360 deg = 200 steps)
-  for (int s = 0; s < STEPS_PER_DISPENSE; s++) {
-    motors[capsuleIdx].stepOne(1, DISPENSE_STEP_DELAY_US);
+  // Rotate one full dispense revolution (200 steps = 360 deg)
+  for (int s = 0; s < kStepsPerDispense; ++s) {
+    gMotors[capsuleIdx].StepOne(1, kDispenseStepUs);
   }
 
-  // Wait briefly for pill to pass the IR sensor (click yellow IR PILL or 'P')
+  // Wait briefly for the pill to finish sliding past the IR sensor
   unsigned long waitStart = millis();
-  while (millis() - waitStart < PILL_DROP_WAIT_MS) {
-    if (checkIrDetected()) {
+  while (millis() - waitStart < kPillDropWaitMs) {
+    if (CheckIrDetected()) {
       break;
     }
-    bool pinState = digitalRead(IR_SENSOR_PIN);
-    bool active = IR_ACTIVE_LOW ? (pinState == LOW) : (pinState == HIGH);
+    bool pinState = digitalRead(kIrSensorPin);
+    bool active = kIrActiveLow ? (pinState == LOW) : (pinState == HIGH);
     if (active) {
       delay(5);
-      pinState = digitalRead(IR_SENSOR_PIN);
-      active = IR_ACTIVE_LOW ? (pinState == LOW) : (pinState == HIGH);
+      pinState = digitalRead(kIrSensorPin);
+      active = kIrActiveLow ? (pinState == LOW) : (pinState == HIGH);
       if (active) {
-        irPillDetected = true;
+        gIrPillDetected = true;
         break;
       }
     }
     delay(5);
   }
 
-  bool detected = checkIrDetected();
-  disarmIrSensor();
+  bool detected = CheckIrDetected();
+  DisarmIrSensor();
   return detected;
 }
 
-// Dispense ONE pill:
-//   1. Motor spins once.
-//   2. If IR sensor didn't detect a pill coming out, motor spins ONCE MORE.
-bool dispenseSinglePill(uint8_t capsuleIdx) {
-  if (capsuleIdx >= NUM_CAPSULES) return false;
+// Dispense ONE pill: spin once, and if IR didn't detect a pill, spin once more
+bool DispenseSinglePill(int capsuleIdx) {
+  if (capsuleIdx < 0 || capsuleIdx >= kNumCapsules) {
+    return false;
+  }
 
   Serial.print(F("[DISPENSE] Capsule "));
   Serial.print(capsuleIdx + 1);
-  Serial.println(F(": Spinning once... (Click yellow IR PILL or press 'P' to confirm)"));
+  Serial.println(F(": Spinning once... (Click yellow IR PILL or press 'P')"));
 
-  if (spinOnceAndCheckIr(capsuleIdx)) {
+  if (SpinOnceAndCheckIr(capsuleIdx)) {
     Serial.println(F("[IR] Pill detected on first spin!"));
     return true;
   }
 
-  // IR did NOT detect a pill -> automatically spin once more
-  for (uint8_t retry = 1; retry <= MAX_RETRY_SPINS; retry++) {
-    Serial.print(F("[IR] No pill detected! Spinning once more (retry "));
+  // No pill detected -> spin once more automatically
+  for (int retry = 1; retry <= kMaxRetrySpins; ++retry) {
+    Serial.print(F("[IR] No pill detected! Retrying spin "));
     Serial.print(retry);
     Serial.print('/');
-    Serial.print(MAX_RETRY_SPINS);
-    Serial.println(F(")..."));
+    Serial.println(kMaxRetrySpins);
 
-    lcd.setCursor(0, 1);
-    lcd.print(F("No pill! Retry.."));
+    gLcd.setCursor(0, 1);
+    gLcd.print(F("No pill! Retry.."));
 
-    if (spinOnceAndCheckIr(capsuleIdx)) {
+    if (SpinOnceAndCheckIr(capsuleIdx)) {
       Serial.println(F("[IR] Pill detected on retry spin!"));
       return true;
     }
@@ -521,400 +552,397 @@ bool dispenseSinglePill(uint8_t capsuleIdx) {
 
   Serial.print(F("[WARN] Capsule "));
   Serial.print(capsuleIdx + 1);
-  Serial.println(F(": No pill detected after retry (jammed or empty)."));
+  Serial.println(F(": No pill after retry (jammed or empty)."));
   return false;
 }
 
-uint8_t dispensePills(uint8_t capsuleIdx, uint8_t qty, const char* reason) {
-  if (capsuleIdx >= NUM_CAPSULES || qty == 0) return 0;
+int DispensePills(int capsuleIdx, int qty, const char * reason) {
+  if (capsuleIdx < 0 || capsuleIdx >= kNumCapsules || qty <= 0) {
+    return 0;
+  }
 
-  uint8_t confirmed = 0;
+  int confirmed = 0;
 
-  for (uint8_t i = 1; i <= qty; i++) {
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(reason);
-    lcd.print(F(" Cap "));
-    lcd.print(capsuleIdx + 1);
+  for (int i = 1; i <= qty; ++i) {
+    gLcd.clear();
+    gLcd.setCursor(0, 0);
+    gLcd.print(reason);
+    gLcd.print(F(" Cap "));
+    gLcd.print(capsuleIdx + 1);
 
-    lcd.setCursor(0, 1);
-    lcd.print(F("Pill "));
-    lcd.print(i);
-    lcd.print('/');
-    lcd.print(qty);
-    lcd.print(F(" Spin..."));
+    gLcd.setCursor(0, 1);
+    gLcd.print(F("Pill "));
+    gLcd.print(i);
+    gLcd.print('/');
+    gLcd.print(qty);
+    gLcd.print(F(" Spin..."));
 
-    bool ok = dispenseSinglePill(capsuleIdx);
-    if (ok) {
-      confirmed++;
-      if (store.inventory[capsuleIdx] > 0) {
-        store.inventory[capsuleIdx]--;
+    if (DispenseSinglePill(capsuleIdx)) {
+      ++confirmed;
+      if (gStore.fInventory[capsuleIdx] > 0) {
+        --gStore.fInventory[capsuleIdx];
       }
-      lcd.setCursor(0, 1);
-      lcd.print(F("Pill "));
-      lcd.print(i);
-      lcd.print('/');
-      lcd.print(qty);
-      lcd.print(F(" OK!    "));
+      gLcd.setCursor(0, 1);
+      gLcd.print(F("Pill "));
+      gLcd.print(i);
+      gLcd.print('/');
+      gLcd.print(qty);
+      gLcd.print(F(" OK!    "));
       delay(500);
     } else {
-      lcd.setCursor(0, 1);
-      lcd.print(F("ERR:Jam/Empty!  "));
+      gLcd.setCursor(0, 1);
+      gLcd.print(F("ERR:Jam/Empty!  "));
       delay(1400);
       break;
     }
   }
 
-  saveSettings();
+  SaveSettings();
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(F("Cap "));
-  lcd.print(capsuleIdx + 1);
-  lcd.print(F(" Done: "));
-  lcd.print(confirmed);
-  lcd.print('/');
-  lcd.print(qty);
+  gLcd.clear();
+  gLcd.setCursor(0, 0);
+  gLcd.print(F("Cap "));
+  gLcd.print(capsuleIdx + 1);
+  gLcd.print(F(" Done: "));
+  gLcd.print(confirmed);
+  gLcd.print('/');
+  gLcd.print(qty);
 
-  lcd.setCursor(0, 1);
+  gLcd.setCursor(0, 1);
   if (confirmed < qty) {
-    lcd.print(F("Try Loosen Pills"));
-  } else if (store.inventory[capsuleIdx] <= LOW_SUPPLY_THRESHOLD) {
-    lcd.print(F("LOW SUPPLY: "));
-    lcd.print(store.inventory[capsuleIdx]);
+    gLcd.print(F("Try Loosen Pills"));
+  } else if (gStore.fInventory[capsuleIdx] <= kLowSupplyThreshold) {
+    gLcd.print(F("LOW SUPPLY: "));
+    gLcd.print(gStore.fInventory[capsuleIdx]);
   } else {
-    lcd.print(F("Left: "));
-    lcd.print(store.inventory[capsuleIdx]);
-    lcd.print(F(" pills"));
+    gLcd.print(F("Left: "));
+    gLcd.print(gStore.fInventory[capsuleIdx]);
+    gLcd.print(F(" pills"));
   }
   delay(1400);
 
-  // Resync clock tick so fast simSpeed doesn't jump ahead after dispensing
-  softClock.lastTickMs = millis();
-  screenDirty = true;
+  gClock.fLastTickMs = millis();
+  gScreenDirty = true;
   return confirmed;
 }
 
 // Aggressive CW and CCW oscillation to loosen stuck pills
-void loosenCapsule(uint8_t capsuleIdx) {
-  if (capsuleIdx >= NUM_CAPSULES) return;
+void LoosenCapsule(int capsuleIdx) {
+  if (capsuleIdx < 0 || capsuleIdx >= kNumCapsules) {
+    return;
+  }
 
   Serial.print(F("[LOOSEN] Aggressively spinning Capsule "));
   Serial.print(capsuleIdx + 1);
   Serial.println(F(" CW <-> CCW..."));
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(F("Loosening Cap "));
-  lcd.print(capsuleIdx + 1);
-  lcd.setCursor(0, 1);
-  lcd.print(F("CW <-> CCW ...  "));
+  gLcd.clear();
+  gLcd.setCursor(0, 0);
+  gLcd.print(F("Loosening Cap "));
+  gLcd.print(capsuleIdx + 1);
+  gLcd.setCursor(0, 1);
+  gLcd.print(F("CW <-> CCW ...  "));
 
-  motors[capsuleIdx].loosenPills(
-      LOOSEN_CYCLES,
-      LOOSEN_SWEEP_STEPS,
-      LOOSEN_STEP_DELAY_US,
-      LOOSEN_DIR_PAUSE_MS);
+  gMotors[capsuleIdx].LoosenPills(
+      kLoosenCycles,
+      kLoosenSweepSteps,
+      kLoosenStepUs,
+      kLoosenPauseMs);
 
-  lcd.setCursor(0, 1);
-  lcd.print(F("Loosen Complete!"));
+  gLcd.setCursor(0, 1);
+  gLcd.print(F("Loosen Complete!"));
   delay(900);
 
-  softClock.lastTickMs = millis();
+  gClock.fLastTickMs = millis();
   Serial.println(F("[LOOSEN] Complete."));
-  screenDirty = true;
+  gScreenDirty = true;
 }
 
 // ============================================================================
-//  WEEKLY / DAILY SCHEDULER CHECK
+//  WEEKLY & DAILY SCHEDULER CHECK
 // ============================================================================
 
-void checkSchedules() {
-  int16_t currentDayMinute = (int16_t)softClock.hour * 60 + softClock.minute;
-  uint8_t todayBit = (uint8_t)(1 << softClock.dayOfWeek);
+void CheckSchedules() {
+  int currentDayMinute = gClock.fHour * 60 + gClock.fMinute;
+  unsigned char todayBit = static_cast<unsigned char>(1 << gClock.fDayOfWeek);
 
-  for (uint8_t i = 0; i < NUM_SCHEDULES; i++) {
-    const Schedule& sc = store.schedules[i];
-    if (!sc.enabled) continue;
-    if ((sc.dayMask & todayBit) == 0) continue;
+  for (int i = 0; i < kNumSchedules; ++i) {
+    const TSchedule & sc = gStore.fSchedules[i];
+    if (!sc.fEnabled) {
+      continue;
+    }
+    if ((sc.fDayMask & todayBit) == 0) {
+      continue;
+    }
 
-    if (sc.hour == softClock.hour && sc.minute == softClock.minute) {
-      if (lastTriggeredMin[i] != currentDayMinute) {
-        lastTriggeredMin[i] = currentDayMinute;
+    if (sc.fHour == gClock.fHour && sc.fMinute == gClock.fMinute) {
+      if (gLastTriggeredMin[i] != currentDayMinute) {
+        gLastTriggeredMin[i] = currentDayMinute;
 
         Serial.print(F("[SCHED] Firing Schedule #"));
         Serial.print(i + 1);
         Serial.print(F(" -> Capsule "));
-        Serial.print(sc.capsule + 1);
+        Serial.print(sc.fCapsule + 1);
         Serial.print(F(" x"));
-        Serial.println(sc.quantity);
+        Serial.println(sc.fQuantity);
 
-        dispensePills(sc.capsule, sc.quantity, "AUTO");
-        currentScreen = SCR_HOME;
-        screenDirty = true;
+        DispensePills(sc.fCapsule, sc.fQuantity, "AUTO");
+        gCurrentScreen = EScreen::kHome;
+        gScreenDirty = true;
       }
     } else {
-      // Clear guard once clock moves to a different minute so it fires next day
-      lastTriggeredMin[i] = -1;
+      gLastTriggeredMin[i] = -1;
     }
   }
 }
 
 // ============================================================================
-//  BUTTON POLLING WITH DEBOUNCE
+//  BUTTON POLLING
 // ============================================================================
 
-ButtonId readButtonPress() {
-  if (serialInjectedBtn != BTN_NONE) {
-    ButtonId b = serialInjectedBtn;
-    serialInjectedBtn = BTN_NONE;
-    return b;
+EButton ReadButtonPress() {
+  if (gSerialBtn != EButton::kNone) {
+    EButton btn = gSerialBtn;
+    gSerialBtn = EButton::kNone;
+    return btn;
   }
 
   unsigned long now = millis();
-  for (uint8_t i = 0; i < 5; i++) {
-    bool reading = digitalRead(buttons[i].pin);
-    if (reading != buttons[i].lastReading) {
-      buttons[i].lastChangeMs = now;
-      buttons[i].lastReading = reading;
-    }
-    if ((now - buttons[i].lastChangeMs) >= BTN_DEBOUNCE_MS) {
-      if (reading != buttons[i].stableState) {
-        buttons[i].stableState = reading;
-        if (reading == LOW) {
-          return static_cast<ButtonId>(i + 1);
-        }
-      }
+  for (int i = 0; i < 5; ++i) {
+    if (gButtons[i].WasPressed(now)) {
+      return gButtons[i].GetId();
     }
   }
-  return BTN_NONE;
+  return EButton::kNone;
 }
 
 // ============================================================================
-//  LCD INTERFACE RENDERING
+//  16x2 LCD MENU RENDERING (ALL LINES <= 16 CHARACTERS)
 // ============================================================================
 
-void renderHomeScreen() {
-  lcd.setCursor(0, 0);
-  lcd.print(DAY_NAMES[softClock.dayOfWeek]);
-  lcd.print(' ');
-  printTwoDigits(softClock.hour);
-  lcd.print(':');
-  printTwoDigits(softClock.minute);
-  lcd.print(':');
-  printTwoDigits(softClock.second);
+void RenderHomeScreen() {
+  gLcd.setCursor(0, 0);
+  gLcd.print(kDayNames[gClock.fDayOfWeek]);
+  gLcd.print(' ');
+  PrintTwoDigitsLcd(gClock.fHour);
+  gLcd.print(':');
+  PrintTwoDigitsLcd(gClock.fMinute);
+  gLcd.print(':');
+  PrintTwoDigitsLcd(gClock.fSecond);
 
-  bool lowSupply = (store.inventory[0] <= LOW_SUPPLY_THRESHOLD) ||
-                   (store.inventory[1] <= LOW_SUPPLY_THRESHOLD);
+  bool lowSupply = (gStore.fInventory[0] <= kLowSupplyThreshold) ||
+                   (gStore.fInventory[1] <= kLowSupplyThreshold);
   if (lowSupply) {
-    lcd.print(F(" LOW"));
-  } else if (softClock.simSpeed == 60) {
-    lcd.print(F(" 60x"));
-  } else if (softClock.simSpeed == 10) {
-    lcd.print(F(" 10x"));
+    gLcd.print(F(" LOW"));
+  } else if (gClock.fSimSpeed == 60) {
+    gLcd.print(F(" 60x"));
+  } else if (gClock.fSimSpeed == 10) {
+    gLcd.print(F(" 10x"));
   } else {
-    lcd.print(F(" OK "));
+    gLcd.print(F(" OK "));
   }
 
-  lcd.setCursor(0, 1);
-  lcd.print(F("C1:"));
-  lcd.print(store.inventory[0]);
-  if (store.inventory[0] < 10) lcd.print(F("  "));
-  else if (store.inventory[0] < 100) lcd.print(' ');
+  gLcd.setCursor(0, 1);
+  gLcd.print(F("C1:"));
+  gLcd.print(gStore.fInventory[0]);
+  if (gStore.fInventory[0] < 10)       gLcd.print(F("  "));
+  else if (gStore.fInventory[0] < 100) gLcd.print(' ');
 
-  lcd.print(F(" C2:"));
-  lcd.print(store.inventory[1]);
-  if (store.inventory[1] < 10) lcd.print(F("  "));
-  else if (store.inventory[1] < 100) lcd.print(' ');
+  gLcd.print(F(" C2:"));
+  gLcd.print(gStore.fInventory[1]);
+  if (gStore.fInventory[1] < 10)       gLcd.print(F("  "));
+  else if (gStore.fInventory[1] < 100) gLcd.print(' ');
 
-  lcd.print(F(" OK"));
+  gLcd.print(F(" OK"));
 }
 
-void renderScreen() {
-  if (!screenDirty) return;
-  screenDirty = false;
+void RenderScreen() {
+  if (!gScreenDirty) {
+    return;
+  }
+  gScreenDirty = false;
 
-  if (currentScreen == SCR_HOME) {
-    lcd.clear();
-    renderHomeScreen();
+  if (gCurrentScreen == EScreen::kHome) {
+    gLcd.clear();
+    RenderHomeScreen();
     return;
   }
 
-  lcd.clear();
+  gLcd.clear();
 
-  switch (currentScreen) {
-    case SCR_MAIN_MENU:
-      lcd.setCursor(0, 0);
-      lcd.print(F("== MAIN MENU =="));
-      lcd.setCursor(0, 1);
-      lcd.print('>');
-      switch (mainMenuIdx) {
-        case 0: lcd.print(F("1.Manual Disp ")); break;
-        case 1: lcd.print(F("2.Set Schedule")); break;
-        case 2: lcd.print(F("3.Loosen Pills")); break;
-        case 3: lcd.print(F("4.Pill Count  ")); break;
-        case 4: lcd.print(F("5.Set Clock   ")); break;
-        case 5: lcd.print(F("6.Sim Speed   ")); break;
+  switch (gCurrentScreen) {
+    case EScreen::kMainMenu:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("== MAIN MENU =="));
+      gLcd.setCursor(0, 1);
+      gLcd.print('>');
+      switch (gMainMenuIdx) {
+        case 0: gLcd.print(F("1.Manual Disp ")); break;
+        case 1: gLcd.print(F("2.Set Schedule")); break;
+        case 2: gLcd.print(F("3.Loosen Pills")); break;
+        case 3: gLcd.print(F("4.Pill Count  ")); break;
+        case 4: gLcd.print(F("5.Set Clock   ")); break;
+        case 5: gLcd.print(F("6.Sim Speed   ")); break;
       }
       break;
 
-    case SCR_MANUAL_CAP:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Manual: Pick Cap"));
-      lcd.setCursor(0, 1);
-      lcd.print('>');
-      if (manualCapChoice == 0)      lcd.print(F("Capsule 1      "));
-      else if (manualCapChoice == 1) lcd.print(F("Capsule 2      "));
-      else                           lcd.print(F("Both (Cap 1&2) "));
+    case EScreen::kManualCap:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Manual: Pick Cap"));
+      gLcd.setCursor(0, 1);
+      gLcd.print('>');
+      if (gManualCapChoice == 0)      gLcd.print(F("Capsule 1      "));
+      else if (gManualCapChoice == 1) gLcd.print(F("Capsule 2      "));
+      else                            gLcd.print(F("Both (Cap 1&2) "));
       break;
 
-    case SCR_MANUAL_QTY:
-      lcd.setCursor(0, 0);
-      if (manualCapChoice == 0)      lcd.print(F("Cap 1: How many?"));
-      else if (manualCapChoice == 1) lcd.print(F("Cap 2: How many?"));
-      else                           lcd.print(F("Both: Qty each? "));
-      lcd.setCursor(0, 1);
-      lcd.print(F("Qty: "));
-      lcd.print(manualQty);
-      lcd.print(F("  OK=Next"));
+    case EScreen::kManualQty:
+      gLcd.setCursor(0, 0);
+      if (gManualCapChoice == 0)      gLcd.print(F("Cap 1: How many?"));
+      else if (gManualCapChoice == 1) gLcd.print(F("Cap 2: How many?"));
+      else                            gLcd.print(F("Both: Qty each? "));
+      gLcd.setCursor(0, 1);
+      gLcd.print(F("Qty: "));
+      gLcd.print(gManualQty);
+      gLcd.print(F("  OK=Next"));
       break;
 
-    case SCR_MANUAL_CONFIRM:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Dispense "));
-      lcd.print(manualQty);
-      lcd.print(F(" from"));
-      lcd.setCursor(0, 1);
-      if (manualCapChoice == 0)      lcd.print(F("Cap 1?  OK / BCK"));
-      else if (manualCapChoice == 1) lcd.print(F("Cap 2?  OK / BCK"));
-      else                           lcd.print(F("Both?   OK / BCK"));
+    case EScreen::kManualConfirm:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Dispense "));
+      gLcd.print(gManualQty);
+      gLcd.print(F(" from"));
+      gLcd.setCursor(0, 1);
+      if (gManualCapChoice == 0)      gLcd.print(F("Cap 1?  OK / BCK"));
+      else if (gManualCapChoice == 1) gLcd.print(F("Cap 2?  OK / BCK"));
+      else                            gLcd.print(F("Both?   OK / BCK"));
       break;
 
-    case SCR_SCHED_LIST: {
-      const Schedule& sc = store.schedules[selectedSchedIdx];
-      lcd.setCursor(0, 0);
-      lcd.print(F("Sched #"));
-      lcd.print(selectedSchedIdx + 1);
-      lcd.print(sc.enabled ? F(" [ON] ") : F(" [OFF]"));
-      lcd.setCursor(0, 1);
-      lcd.print('C');
-      lcd.print(sc.capsule + 1);
-      lcd.print(' ');
-      printTwoDigits(sc.hour);
-      lcd.print(':');
-      printTwoDigits(sc.minute);
-      lcd.print(F(" x"));
-      lcd.print(sc.quantity);
-      lcd.print(F(" OK"));
+    case EScreen::kSchedList: {
+      const TSchedule & sc = gStore.fSchedules[gSelectedSchedIdx];
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Sched #"));
+      gLcd.print(gSelectedSchedIdx + 1);
+      gLcd.print(sc.fEnabled ? F(" [ON] ") : F(" [OFF]"));
+      gLcd.setCursor(0, 1);
+      gLcd.print('C');
+      gLcd.print(sc.fCapsule + 1);
+      gLcd.print(' ');
+      PrintTwoDigitsLcd(sc.fHour);
+      gLcd.print(':');
+      PrintTwoDigitsLcd(sc.fMinute);
+      gLcd.print(F(" x"));
+      gLcd.print(sc.fQuantity);
+      gLcd.print(F(" OK"));
       break;
     }
 
-    case SCR_SCHED_EDIT_FIELD:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Edit Sched #"));
-      lcd.print(selectedSchedIdx + 1);
-      lcd.setCursor(0, 1);
-      switch (schedFieldIdx) {
+    case EScreen::kSchedEditField:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Edit Sched #"));
+      gLcd.print(gSelectedSchedIdx + 1);
+      gLcd.setCursor(0, 1);
+      switch (gSchedFieldIdx) {
         case 0:
-          lcd.print(F("State: "));
-          lcd.print(editSched.enabled ? F("ON ") : F("OFF"));
+          gLcd.print(F("State: "));
+          gLcd.print(gEditSched.fEnabled ? F("ON ") : F("OFF"));
           break;
         case 1:
-          lcd.print(F("Pill : Capsule "));
-          lcd.print(editSched.capsule + 1);
+          gLcd.print(F("Pill : Capsule "));
+          gLcd.print(gEditSched.fCapsule + 1);
           break;
         case 2:
-          lcd.print(F("Hour : "));
-          printTwoDigits(editSched.hour);
-          lcd.print(F(" (24h)"));
+          gLcd.print(F("Hour : "));
+          PrintTwoDigitsLcd(gEditSched.fHour);
+          gLcd.print(F(" (24h)"));
           break;
         case 3:
-          lcd.print(F("Min  : "));
-          printTwoDigits(editSched.minute);
+          gLcd.print(F("Min  : "));
+          PrintTwoDigitsLcd(gEditSched.fMinute);
           break;
         case 4:
-          lcd.print(F("Qty  : "));
-          lcd.print(editSched.quantity);
-          lcd.print(F(" pill(s)"));
+          gLcd.print(F("Qty  : "));
+          gLcd.print(gEditSched.fQuantity);
+          gLcd.print(F(" pill(s)"));
           break;
         case 5:
-          lcd.print(F("Days : "));
-          if (schedDayMode == 0)      lcd.print(F("Daily   "));
-          else if (schedDayMode == 1) lcd.print(F("Mon-Fri "));
-          else if (schedDayMode == 2) lcd.print(F("Sat-Sun "));
-          else                        lcd.print(F("Custom.."));
+          gLcd.print(F("Days : "));
+          if (gSchedDayMode == 0)      gLcd.print(F("Daily   "));
+          else if (gSchedDayMode == 1) gLcd.print(F("Mon-Fri "));
+          else if (gSchedDayMode == 2) gLcd.print(F("Sat-Sun "));
+          else                         gLcd.print(F("Custom.."));
           break;
         case 6:
-          lcd.print(F(">> SAVE SCHED <<"));
+          gLcd.print(F(">> SAVE SCHED <<"));
           break;
       }
       break;
 
-    case SCR_SCHED_EDIT_CUSTOM_DAYS:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Days: "));
-      for (uint8_t d = 0; d < 7; d++) {
-        lcd.print((editSched.dayMask & (1 << d)) ? DAY_SHORT[d] : '-');
+    case EScreen::kSchedEditCustomDays:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Days: "));
+      for (int d = 0; d < 7; ++d) {
+        gLcd.print((gEditSched.fDayMask & (1 << d)) ? kDayShort[d] : '-');
       }
-      lcd.setCursor(0, 1);
-      lcd.print(DAY_NAMES[customDayCursor]);
-      lcd.print((editSched.dayMask & (1 << customDayCursor)) ? F(":ON ") : F(":OFF"));
-      lcd.print(F(" UP/DN OK"));
+      gLcd.setCursor(0, 1);
+      gLcd.print(kDayNames[gCustomDayCursor]);
+      gLcd.print((gEditSched.fDayMask & (1 << gCustomDayCursor)) ? F(":ON ") : F(":OFF"));
+      gLcd.print(F(" UP/DN OK"));
       break;
 
-    case SCR_LOOSEN_SELECT:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Loosen/Unjam Cap"));
-      lcd.setCursor(0, 1);
-      lcd.print('>');
-      if (loosenChoice == 0)      lcd.print(F("Capsule 1      "));
-      else if (loosenChoice == 1) lcd.print(F("Capsule 2      "));
-      else                        lcd.print(F("Both (Cap 1&2) "));
+    case EScreen::kLoosenSelect:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Loosen/Unjam Cap"));
+      gLcd.setCursor(0, 1);
+      gLcd.print('>');
+      if (gLoosenChoice == 0)      gLcd.print(F("Capsule 1      "));
+      else if (gLoosenChoice == 1) gLcd.print(F("Capsule 2      "));
+      else                         gLcd.print(F("Both (Cap 1&2) "));
       break;
 
-    case SCR_INV_SELECT:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Set Pill Count:"));
-      lcd.setCursor(0, 1);
-      lcd.print(F(">Cap "));
-      lcd.print(invCapIdx + 1);
-      lcd.print(F(" (Now:"));
-      lcd.print(store.inventory[invCapIdx]);
-      lcd.print(')');
+    case EScreen::kInvSelect:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Set Pill Count:"));
+      gLcd.setCursor(0, 1);
+      gLcd.print(F(">Cap "));
+      gLcd.print(gInvCapIdx + 1);
+      gLcd.print(F(" (Now:"));
+      gLcd.print(gStore.fInventory[gInvCapIdx]);
+      gLcd.print(')');
       break;
 
-    case SCR_INV_EDIT:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Cap "));
-      lcd.print(invCapIdx + 1);
-      lcd.print(F(" Pill Count"));
-      lcd.setCursor(0, 1);
-      lcd.print(F("Pills:"));
-      lcd.print(invEditVal);
-      lcd.print(F(" OK=Sv"));
+    case EScreen::kInvEdit:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Cap "));
+      gLcd.print(gInvCapIdx + 1);
+      gLcd.print(F(" Pill Count"));
+      gLcd.setCursor(0, 1);
+      gLcd.print(F("Pills:"));
+      gLcd.print(gInvEditVal);
+      gLcd.print(F(" OK=Sv"));
       break;
 
-    case SCR_CLOCK_EDIT:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Clock: "));
-      lcd.print(DAY_NAMES[editDay]);
-      lcd.print(' ');
-      printTwoDigits(editHour);
-      lcd.print(':');
-      printTwoDigits(editMin);
-      lcd.setCursor(0, 1);
-      if (clockFieldIdx == 0)      lcd.print(F("Edit: DAY  UP/DN"));
-      else if (clockFieldIdx == 1) lcd.print(F("Edit: HOUR UP/DN"));
-      else                         lcd.print(F("Edit: MIN  OK=SV"));
+    case EScreen::kClockEdit:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Clock: "));
+      gLcd.print(kDayNames[gEditDay]);
+      gLcd.print(' ');
+      PrintTwoDigitsLcd(gEditHour);
+      gLcd.print(':');
+      PrintTwoDigitsLcd(gEditMin);
+      gLcd.setCursor(0, 1);
+      if (gClockFieldIdx == 0)      gLcd.print(F("Edit: DAY  UP/DN"));
+      else if (gClockFieldIdx == 1) gLcd.print(F("Edit: HOUR UP/DN"));
+      else                          gLcd.print(F("Edit: MIN  OK=SV"));
       break;
 
-    case SCR_SIM_SPEED:
-      lcd.setCursor(0, 0);
-      lcd.print(F("Clock Sim Speed:"));
-      lcd.setCursor(0, 1);
-      if (softClock.simSpeed == 1)       lcd.print(F(">1x (Real Time) "));
-      else if (softClock.simSpeed == 10) lcd.print(F(">10x (1m = 6s)  "));
-      else                               lcd.print(F(">60x (1m = 1s)  "));
+    case EScreen::kSimSpeed:
+      gLcd.setCursor(0, 0);
+      gLcd.print(F("Clock Sim Speed:"));
+      gLcd.setCursor(0, 1);
+      if (gClock.fSimSpeed == 1)       gLcd.print(F(">1x (Real Time) "));
+      else if (gClock.fSimSpeed == 10) gLcd.print(F(">10x (1m = 6s)  "));
+      else                             gLcd.print(F(">60x (1m = 1s)  "));
       break;
 
     default:
@@ -926,451 +954,454 @@ void renderScreen() {
 //  BUTTON NAVIGATION LOGIC
 // ============================================================================
 
-uint8_t detectDayMode(uint8_t mask) {
-  if (mask == MASK_DAILY)    return 0;
-  if (mask == MASK_WEEKDAYS) return 1;
-  if (mask == MASK_WEEKENDS) return 2;
+int DetectDayMode(unsigned char mask) {
+  if (mask == kMaskDaily)    return 0;
+  if (mask == kMaskWeekdays) return 1;
+  if (mask == kMaskWeekends) return 2;
   return 3; // Custom
 }
 
-void handleButton(ButtonId btn) {
-  if (btn == BTN_NONE) return;
-
-  if (btn == BTN_MANUAL) {
-    manualCapChoice = 0;
-    manualQty = 1;
-    currentScreen = SCR_MANUAL_CAP;
-    screenDirty = true;
+void HandleButton(EButton btn) {
+  if (btn == EButton::kNone) {
     return;
   }
 
-  switch (currentScreen) {
-    case SCR_HOME:
-      if (btn == BTN_SELECT) {
-        currentScreen = SCR_MAIN_MENU;
-        screenDirty = true;
+  // Dedicated MANUAL button jumps straight to Manual Dispense
+  if (btn == EButton::kManual) {
+    gManualCapChoice = 0;
+    gManualQty = 1;
+    gCurrentScreen = EScreen::kManualCap;
+    gScreenDirty = true;
+    return;
+  }
+
+  switch (gCurrentScreen) {
+    case EScreen::kHome:
+      if (btn == EButton::kSelect) {
+        gCurrentScreen = EScreen::kMainMenu;
+        gScreenDirty = true;
       }
       break;
 
-    case SCR_MAIN_MENU:
-      if (btn == BTN_UP) {
-        mainMenuIdx = (mainMenuIdx + MAIN_MENU_COUNT - 1) % MAIN_MENU_COUNT;
-      } else if (btn == BTN_DOWN) {
-        mainMenuIdx = (mainMenuIdx + 1) % MAIN_MENU_COUNT;
-      } else if (btn == BTN_BACK) {
-        currentScreen = SCR_HOME;
-      } else if (btn == BTN_SELECT) {
-        switch (mainMenuIdx) {
+    case EScreen::kMainMenu:
+      if (btn == EButton::kUp) {
+        gMainMenuIdx = (gMainMenuIdx + kMainMenuCount - 1) % kMainMenuCount;
+      } else if (btn == EButton::kDown) {
+        gMainMenuIdx = (gMainMenuIdx + 1) % kMainMenuCount;
+      } else if (btn == EButton::kBack) {
+        gCurrentScreen = EScreen::kHome;
+      } else if (btn == EButton::kSelect) {
+        switch (gMainMenuIdx) {
           case 0:
-            manualCapChoice = 0;
-            manualQty = 1;
-            currentScreen = SCR_MANUAL_CAP;
+            gManualCapChoice = 0;
+            gManualQty = 1;
+            gCurrentScreen = EScreen::kManualCap;
             break;
           case 1:
-            currentScreen = SCR_SCHED_LIST;
+            gCurrentScreen = EScreen::kSchedList;
             break;
           case 2:
-            loosenChoice = 0;
-            currentScreen = SCR_LOOSEN_SELECT;
+            gLoosenChoice = 0;
+            gCurrentScreen = EScreen::kLoosenSelect;
             break;
           case 3:
-            invCapIdx = 0;
-            currentScreen = SCR_INV_SELECT;
+            gInvCapIdx = 0;
+            gCurrentScreen = EScreen::kInvSelect;
             break;
           case 4:
-            editDay = softClock.dayOfWeek;
-            editHour = softClock.hour;
-            editMin = softClock.minute;
-            clockFieldIdx = 0;
-            currentScreen = SCR_CLOCK_EDIT;
+            gEditDay = gClock.fDayOfWeek;
+            gEditHour = gClock.fHour;
+            gEditMin = gClock.fMinute;
+            gClockFieldIdx = 0;
+            gCurrentScreen = EScreen::kClockEdit;
             break;
           case 5:
-            currentScreen = SCR_SIM_SPEED;
+            gCurrentScreen = EScreen::kSimSpeed;
             break;
         }
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_MANUAL_CAP:
-      if (btn == BTN_UP)          manualCapChoice = (manualCapChoice + 2) % 3;
-      else if (btn == BTN_DOWN)   manualCapChoice = (manualCapChoice + 1) % 3;
-      else if (btn == BTN_BACK)   currentScreen = SCR_MAIN_MENU;
-      else if (btn == BTN_SELECT) currentScreen = SCR_MANUAL_QTY;
-      screenDirty = true;
+    case EScreen::kManualCap:
+      if (btn == EButton::kUp)          gManualCapChoice = (gManualCapChoice + 2) % 3;
+      else if (btn == EButton::kDown)   gManualCapChoice = (gManualCapChoice + 1) % 3;
+      else if (btn == EButton::kBack)   gCurrentScreen = EScreen::kMainMenu;
+      else if (btn == EButton::kSelect) gCurrentScreen = EScreen::kManualQty;
+      gScreenDirty = true;
       break;
 
-    case SCR_MANUAL_QTY:
-      if (btn == BTN_UP && manualQty < MAX_DOSE_QTY) manualQty++;
-      else if (btn == BTN_DOWN && manualQty > 1)     manualQty--;
-      else if (btn == BTN_BACK)   currentScreen = SCR_MANUAL_CAP;
-      else if (btn == BTN_SELECT) currentScreen = SCR_MANUAL_CONFIRM;
-      screenDirty = true;
+    case EScreen::kManualQty:
+      if (btn == EButton::kUp && gManualQty < kMaxDoseQty) ++gManualQty;
+      else if (btn == EButton::kDown && gManualQty > 1)    --gManualQty;
+      else if (btn == EButton::kBack)   gCurrentScreen = EScreen::kManualCap;
+      else if (btn == EButton::kSelect) gCurrentScreen = EScreen::kManualConfirm;
+      gScreenDirty = true;
       break;
 
-    case SCR_MANUAL_CONFIRM:
-      if (btn == BTN_BACK) {
-        currentScreen = SCR_MANUAL_QTY;
-      } else if (btn == BTN_SELECT) {
-        if (manualCapChoice == 0) {
-          dispensePills(0, manualQty, "MAN");
-        } else if (manualCapChoice == 1) {
-          dispensePills(1, manualQty, "MAN");
+    case EScreen::kManualConfirm:
+      if (btn == EButton::kBack) {
+        gCurrentScreen = EScreen::kManualQty;
+      } else if (btn == EButton::kSelect) {
+        if (gManualCapChoice == 0) {
+          DispensePills(0, gManualQty, "MAN");
+        } else if (gManualCapChoice == 1) {
+          DispensePills(1, gManualQty, "MAN");
         } else {
-          dispensePills(0, manualQty, "MAN");
-          dispensePills(1, manualQty, "MAN");
+          DispensePills(0, gManualQty, "MAN");
+          DispensePills(1, gManualQty, "MAN");
         }
-        currentScreen = SCR_HOME;
+        gCurrentScreen = EScreen::kHome;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_SCHED_LIST:
-      if (btn == BTN_UP) {
-        selectedSchedIdx = (selectedSchedIdx + NUM_SCHEDULES - 1) % NUM_SCHEDULES;
-      } else if (btn == BTN_DOWN) {
-        selectedSchedIdx = (selectedSchedIdx + 1) % NUM_SCHEDULES;
-      } else if (btn == BTN_BACK) {
-        currentScreen = SCR_MAIN_MENU;
-      } else if (btn == BTN_SELECT) {
-        editSched = store.schedules[selectedSchedIdx];
-        schedDayMode = detectDayMode(editSched.dayMask);
-        schedFieldIdx = 0;
-        currentScreen = SCR_SCHED_EDIT_FIELD;
+    case EScreen::kSchedList:
+      if (btn == EButton::kUp) {
+        gSelectedSchedIdx = (gSelectedSchedIdx + kNumSchedules - 1) % kNumSchedules;
+      } else if (btn == EButton::kDown) {
+        gSelectedSchedIdx = (gSelectedSchedIdx + 1) % kNumSchedules;
+      } else if (btn == EButton::kBack) {
+        gCurrentScreen = EScreen::kMainMenu;
+      } else if (btn == EButton::kSelect) {
+        gEditSched = gStore.fSchedules[gSelectedSchedIdx];
+        gSchedDayMode = DetectDayMode(gEditSched.fDayMask);
+        gSchedFieldIdx = 0;
+        gCurrentScreen = EScreen::kSchedEditField;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_SCHED_EDIT_FIELD:
-      if (btn == BTN_UP || btn == BTN_DOWN) {
-        int8_t delta = (btn == BTN_UP) ? 1 : -1;
-        switch (schedFieldIdx) {
-          case 0: editSched.enabled = !editSched.enabled; break;
-          case 1: editSched.capsule = (editSched.capsule + 1) % NUM_CAPSULES; break;
-          case 2: editSched.hour = (editSched.hour + 24 + delta) % 24; break;
-          case 3: editSched.minute = (editSched.minute + 60 + delta) % 60; break;
+    case EScreen::kSchedEditField:
+      if (btn == EButton::kUp || btn == EButton::kDown) {
+        int delta = (btn == EButton::kUp) ? 1 : -1;
+        switch (gSchedFieldIdx) {
+          case 0: gEditSched.fEnabled = !gEditSched.fEnabled; break;
+          case 1: gEditSched.fCapsule = (gEditSched.fCapsule + 1) % kNumCapsules; break;
+          case 2: gEditSched.fHour = (gEditSched.fHour + 24 + delta) % 24; break;
+          case 3: gEditSched.fMinute = (gEditSched.fMinute + 60 + delta) % 60; break;
           case 4:
-            if (delta > 0 && editSched.quantity < MAX_DOSE_QTY) editSched.quantity++;
-            else if (delta < 0 && editSched.quantity > 1)       editSched.quantity--;
+            if (delta > 0 && gEditSched.fQuantity < kMaxDoseQty) ++gEditSched.fQuantity;
+            else if (delta < 0 && gEditSched.fQuantity > 1)      --gEditSched.fQuantity;
             break;
           case 5:
-            schedDayMode = (schedDayMode + 4 + delta) % 4;
-            if (schedDayMode == 0)      editSched.dayMask = MASK_DAILY;
-            else if (schedDayMode == 1) editSched.dayMask = MASK_WEEKDAYS;
-            else if (schedDayMode == 2) editSched.dayMask = MASK_WEEKENDS;
+            gSchedDayMode = (gSchedDayMode + 4 + delta) % 4;
+            if (gSchedDayMode == 0)      gEditSched.fDayMask = kMaskDaily;
+            else if (gSchedDayMode == 1) gEditSched.fDayMask = kMaskWeekdays;
+            else if (gSchedDayMode == 2) gEditSched.fDayMask = kMaskWeekends;
             break;
           case 6:
-            if (delta < 0) schedFieldIdx = 5;
+            if (delta < 0) gSchedFieldIdx = 5;
             break;
         }
-      } else if (btn == BTN_BACK) {
-        if (schedFieldIdx > 0) schedFieldIdx--;
-        else currentScreen = SCR_SCHED_LIST;
-      } else if (btn == BTN_SELECT) {
-        if (schedFieldIdx == 5 && schedDayMode == 3) {
-          // Only enter 7-day picker when user explicitly picks "Custom.."
-          customDayCursor = 0;
-          currentScreen = SCR_SCHED_EDIT_CUSTOM_DAYS;
-        } else if (schedFieldIdx < 6) {
-          schedFieldIdx++;
+      } else if (btn == EButton::kBack) {
+        if (gSchedFieldIdx > 0) --gSchedFieldIdx;
+        else gCurrentScreen = EScreen::kSchedList;
+      } else if (btn == EButton::kSelect) {
+        if (gSchedFieldIdx == 5 && gSchedDayMode == 3) {
+          gCustomDayCursor = 0;
+          gCurrentScreen = EScreen::kSchedEditCustomDays;
+        } else if (gSchedFieldIdx < 6) {
+          ++gSchedFieldIdx;
         } else {
-          // Save schedule to RAM & EEPROM and jump straight to Home!
-          store.schedules[selectedSchedIdx] = editSched;
-          lastTriggeredMin[selectedSchedIdx] = -1;
-          saveSettings();
+          gStore.fSchedules[gSelectedSchedIdx] = gEditSched;
+          gLastTriggeredMin[gSelectedSchedIdx] = -1;
+          SaveSettings();
+
           Serial.print(F("[SCHED] Saved #"));
-          Serial.print(selectedSchedIdx + 1);
-          Serial.print(editSched.enabled ? F(" [ON] ") : F(" [OFF] "));
+          Serial.print(gSelectedSchedIdx + 1);
+          Serial.print(gEditSched.fEnabled ? F(" [ON] ") : F(" [OFF] "));
           Serial.print(F("Cap "));
-          Serial.print(editSched.capsule + 1);
+          Serial.print(gEditSched.fCapsule + 1);
           Serial.print(' ');
-          printTwoDigitsSerial(editSched.hour);
+          PrintTwoDigitsSerial(gEditSched.fHour);
           Serial.print(':');
-          printTwoDigitsSerial(editSched.minute);
+          PrintTwoDigitsSerial(gEditSched.fMinute);
           Serial.print(F(" x"));
-          Serial.println(editSched.quantity);
+          Serial.println(gEditSched.fQuantity);
 
-          lcd.clear();
-          lcd.setCursor(0, 0);
-          lcd.print(F("Sched #"));
-          lcd.print(selectedSchedIdx + 1);
-          lcd.print(F(" Saved!"));
-          lcd.setCursor(0, 1);
-          lcd.print('C');
-          lcd.print(editSched.capsule + 1);
-          lcd.print(' ');
-          printTwoDigits(editSched.hour);
-          lcd.print(':');
-          printTwoDigits(editSched.minute);
-          lcd.print(editSched.enabled ? F(" [ON]") : F(" [OFF]"));
+          gLcd.clear();
+          gLcd.setCursor(0, 0);
+          gLcd.print(F("Sched #"));
+          gLcd.print(gSelectedSchedIdx + 1);
+          gLcd.print(F(" Saved!"));
+          gLcd.setCursor(0, 1);
+          gLcd.print('C');
+          gLcd.print(gEditSched.fCapsule + 1);
+          gLcd.print(' ');
+          PrintTwoDigitsLcd(gEditSched.fHour);
+          gLcd.print(':');
+          PrintTwoDigitsLcd(gEditSched.fMinute);
+          gLcd.print(gEditSched.fEnabled ? F(" [ON]") : F(" [OFF]"));
           delay(1100);
-          softClock.lastTickMs = millis();
+          gClock.fLastTickMs = millis();
 
-          currentScreen = SCR_HOME;
+          gCurrentScreen = EScreen::kHome;
         }
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_SCHED_EDIT_CUSTOM_DAYS:
-      if (btn == BTN_UP || btn == BTN_DOWN) {
-        editSched.dayMask ^= (uint8_t)(1 << customDayCursor);
-      } else if (btn == BTN_SELECT) {
-        if (customDayCursor < 6) {
-          customDayCursor++;
+    case EScreen::kSchedEditCustomDays:
+      if (btn == EButton::kUp || btn == EButton::kDown) {
+        gEditSched.fDayMask ^= static_cast<unsigned char>(1 << gCustomDayCursor);
+      } else if (btn == EButton::kSelect) {
+        if (gCustomDayCursor < 6) {
+          ++gCustomDayCursor;
         } else {
-          schedFieldIdx = 6;
-          currentScreen = SCR_SCHED_EDIT_FIELD;
+          gSchedFieldIdx = 6;
+          gCurrentScreen = EScreen::kSchedEditField;
         }
-      } else if (btn == BTN_BACK) {
-        if (customDayCursor > 0) customDayCursor--;
-        else currentScreen = SCR_SCHED_EDIT_FIELD;
+      } else if (btn == EButton::kBack) {
+        if (gCustomDayCursor > 0) --gCustomDayCursor;
+        else gCurrentScreen = EScreen::kSchedEditField;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_LOOSEN_SELECT:
-      if (btn == BTN_UP)          loosenChoice = (loosenChoice + 2) % 3;
-      else if (btn == BTN_DOWN)   loosenChoice = (loosenChoice + 1) % 3;
-      else if (btn == BTN_BACK)   currentScreen = SCR_MAIN_MENU;
-      else if (btn == BTN_SELECT) {
-        if (loosenChoice == 0) {
-          loosenCapsule(0);
-        } else if (loosenChoice == 1) {
-          loosenCapsule(1);
+    case EScreen::kLoosenSelect:
+      if (btn == EButton::kUp)          gLoosenChoice = (gLoosenChoice + 2) % 3;
+      else if (btn == EButton::kDown)   gLoosenChoice = (gLoosenChoice + 1) % 3;
+      else if (btn == EButton::kBack)   gCurrentScreen = EScreen::kMainMenu;
+      else if (btn == EButton::kSelect) {
+        if (gLoosenChoice == 0) {
+          LoosenCapsule(0);
+        } else if (gLoosenChoice == 1) {
+          LoosenCapsule(1);
         } else {
-          loosenCapsule(0);
-          loosenCapsule(1);
+          LoosenCapsule(0);
+          LoosenCapsule(1);
         }
-        currentScreen = SCR_HOME;
+        gCurrentScreen = EScreen::kHome;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_INV_SELECT:
-      if (btn == BTN_UP || btn == BTN_DOWN) {
-        invCapIdx = (invCapIdx + 1) % NUM_CAPSULES;
-      } else if (btn == BTN_BACK) {
-        currentScreen = SCR_MAIN_MENU;
-      } else if (btn == BTN_SELECT) {
-        invEditVal = store.inventory[invCapIdx];
-        currentScreen = SCR_INV_EDIT;
+    case EScreen::kInvSelect:
+      if (btn == EButton::kUp || btn == EButton::kDown) {
+        gInvCapIdx = (gInvCapIdx + 1) % kNumCapsules;
+      } else if (btn == EButton::kBack) {
+        gCurrentScreen = EScreen::kMainMenu;
+      } else if (btn == EButton::kSelect) {
+        gInvEditVal = gStore.fInventory[gInvCapIdx];
+        gCurrentScreen = EScreen::kInvEdit;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_INV_EDIT:
-      if (btn == BTN_UP && invEditVal < MAX_INVENTORY)   invEditVal += 5;
-      else if (btn == BTN_DOWN && invEditVal > 0)        invEditVal -= 5;
-      else if (btn == BTN_BACK) currentScreen = SCR_INV_SELECT;
-      else if (btn == BTN_SELECT) {
-        if (invEditVal < 0) invEditVal = 0;
-        if (invEditVal > MAX_INVENTORY) invEditVal = MAX_INVENTORY;
-        store.inventory[invCapIdx] = (uint16_t)invEditVal;
-        saveSettings();
-        showStatusMessage(F("Count Updated!"), F("Saved to EEPROM"), 700);
-        currentScreen = SCR_INV_SELECT;
+    case EScreen::kInvEdit:
+      if (btn == EButton::kUp && gInvEditVal < kMaxInventory)  gInvEditVal += 5;
+      else if (btn == EButton::kDown && gInvEditVal > 0)       gInvEditVal -= 5;
+      else if (btn == EButton::kBack) gCurrentScreen = EScreen::kInvSelect;
+      else if (btn == EButton::kSelect) {
+        gInvEditVal = constrain(gInvEditVal, 0, kMaxInventory);
+        gStore.fInventory[gInvCapIdx] = gInvEditVal;
+        SaveSettings();
+        ShowStatusMessage("Count Updated!", "Saved to EEPROM", 700);
+        gCurrentScreen = EScreen::kInvSelect;
       }
-      if (invEditVal > MAX_INVENTORY) invEditVal = MAX_INVENTORY;
-      if (invEditVal < 0) invEditVal = 0;
-      screenDirty = true;
+      gInvEditVal = constrain(gInvEditVal, 0, kMaxInventory);
+      gScreenDirty = true;
       break;
 
-    case SCR_CLOCK_EDIT:
-      if (btn == BTN_UP || btn == BTN_DOWN) {
-        int8_t delta = (btn == BTN_UP) ? 1 : -1;
-        if (clockFieldIdx == 0)      editDay  = (editDay + 7 + delta) % 7;
-        else if (clockFieldIdx == 1) editHour = (editHour + 24 + delta) % 24;
-        else                         editMin  = (editMin + 60 + delta) % 60;
-      } else if (btn == BTN_BACK) {
-        if (clockFieldIdx > 0) clockFieldIdx--;
-        else currentScreen = SCR_MAIN_MENU;
-      } else if (btn == BTN_SELECT) {
-        if (clockFieldIdx < 2) {
-          clockFieldIdx++;
+    case EScreen::kClockEdit:
+      if (btn == EButton::kUp || btn == EButton::kDown) {
+        int delta = (btn == EButton::kUp) ? 1 : -1;
+        if (gClockFieldIdx == 0)      gEditDay  = (gEditDay + 7 + delta) % 7;
+        else if (gClockFieldIdx == 1) gEditHour = (gEditHour + 24 + delta) % 24;
+        else                          gEditMin  = (gEditMin + 60 + delta) % 60;
+      } else if (btn == EButton::kBack) {
+        if (gClockFieldIdx > 0) --gClockFieldIdx;
+        else gCurrentScreen = EScreen::kMainMenu;
+      } else if (btn == EButton::kSelect) {
+        if (gClockFieldIdx < 2) {
+          ++gClockFieldIdx;
         } else {
-          softClock.dayOfWeek = editDay;
-          softClock.hour = editHour;
-          softClock.minute = editMin;
-          softClock.second = 0;
-          softClock.lastTickMs = millis();
-          showStatusMessage(F("Clock Updated!"), nullptr, 700);
-          currentScreen = SCR_HOME;
+          gClock.fDayOfWeek = gEditDay;
+          gClock.fHour = gEditHour;
+          gClock.fMinute = gEditMin;
+          gClock.fSecond = 0;
+          gClock.fLastTickMs = millis();
+          ShowStatusMessage("Clock Updated!", nullptr, 700);
+          gCurrentScreen = EScreen::kHome;
         }
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
 
-    case SCR_SIM_SPEED:
-      if (btn == BTN_UP || btn == BTN_DOWN) {
-        if (softClock.simSpeed == 1)       softClock.simSpeed = 10;
-        else if (softClock.simSpeed == 10) softClock.simSpeed = 60;
-        else                               softClock.simSpeed = 1;
-        softClock.lastTickMs = millis();
-      } else if (btn == BTN_SELECT || btn == BTN_BACK) {
-        currentScreen = SCR_HOME;
+    case EScreen::kSimSpeed:
+      if (btn == EButton::kUp || btn == EButton::kDown) {
+        if (gClock.fSimSpeed == 1)       gClock.fSimSpeed = 10;
+        else if (gClock.fSimSpeed == 10) gClock.fSimSpeed = 60;
+        else                             gClock.fSimSpeed = 1;
+        gClock.fLastTickMs = millis();
+      } else if (btn == EButton::kSelect || btn == EButton::kBack) {
+        gCurrentScreen = EScreen::kHome;
       }
-      screenDirty = true;
+      gScreenDirty = true;
       break;
   }
 }
 
 // ============================================================================
-//  SERIAL MONITOR COMMANDS (GREAT FOR LIVE WOKWI DEMOS)
+//  SERIAL MONITOR INTERFACE (EASY TESTING COMMANDS)
 // ============================================================================
 
-void printHelpToSerial() {
-  Serial.println(F("\n=== WOKWI PILL DISPENSER COMMANDS ==="));
+void PrintHelpToSerial() {
+  Serial.println(F("\n=== PILL DISPENSER SERIAL COMMANDS ==="));
   Serial.println(F("  DISP <cap 1-2> <qty>       : Dispense pills (e.g. DISP 1 2)"));
-  Serial.println(F("  LOOSEN <cap 1-2>           : Aggressive CW/CCW loosen (e.g. LOOSEN 1)"));
-  Serial.println(F("  TIME <dow 0-6> <h> <m> [s] : Jump clock (e.g. TIME 1 8 0 55)"));
-  Serial.println(F("  SPEED <1|10|60>            : Clock speed (60 = 1 sim min/sec!)"));
-  Serial.println(F("  SCHED <id 1-4> <on> <cap> <h> <m> <qty> <mask>"));
-  Serial.println(F("                             : Set schedule (mask 127=Daily, 62=Mon-Fri)"));
-  Serial.println(F("  INV <cap 1-2> <count>      : Set pill count"));
+  Serial.println(F("  LOOSEN <cap 1-2>           : Aggressive CW/CCW loosen"));
+  Serial.println(F("  TIME <dow 0-6> <h> <m> [s] : Set clock (e.g. TIME 1 8 0 55)"));
+  Serial.println(F("  SPEED <1|10|60>            : Set clock speed"));
+  Serial.println(F("  INV <cap 1-2> <count>      : Set capsule pill count"));
   Serial.println(F("  u / d / s / b / m          : Press UP / DOWN / OK / BACK / MANUAL"));
-  Serial.println(F("  STATUS / HELP              : Show system state or help"));
-  Serial.println(F("  TIP: Click yellow 'IR PILL' button (or press 'P') during spin!\n"));
+  Serial.println(F("  STATUS / HELP              : Show status or help\n"));
 }
 
-void printStatusToSerial() {
+void PrintStatusToSerial() {
   Serial.print(F("Clock: "));
-  Serial.print(DAY_NAMES[softClock.dayOfWeek]);
+  Serial.print(kDayNames[gClock.fDayOfWeek]);
   Serial.print(' ');
-  printTwoDigitsSerial(softClock.hour);
+  PrintTwoDigitsSerial(gClock.fHour);
   Serial.print(':');
-  printTwoDigitsSerial(softClock.minute);
+  PrintTwoDigitsSerial(gClock.fMinute);
   Serial.print(':');
-  printTwoDigitsSerial(softClock.second);
+  PrintTwoDigitsSerial(gClock.fSecond);
   Serial.print(F(" ("));
-  Serial.print(softClock.simSpeed);
+  Serial.print(gClock.fSimSpeed);
   Serial.println(F("x)"));
 
   Serial.print(F("Inventory -> Cap 1: "));
-  Serial.print(store.inventory[0]);
+  Serial.print(gStore.fInventory[0]);
   Serial.print(F(" | Cap 2: "));
-  Serial.println(store.inventory[1]);
+  Serial.println(gStore.fInventory[1]);
 
-  for (uint8_t i = 0; i < NUM_SCHEDULES; i++) {
-    const Schedule& sc = store.schedules[i];
+  for (int i = 0; i < kNumSchedules; ++i) {
+    const TSchedule & sc = gStore.fSchedules[i];
     Serial.print(F("  Sched #"));
     Serial.print(i + 1);
-    Serial.print(sc.enabled ? F(" [ON ] ") : F(" [OFF] "));
+    Serial.print(sc.fEnabled ? F(" [ON ] ") : F(" [OFF] "));
     Serial.print(F("Cap "));
-    Serial.print(sc.capsule + 1);
+    Serial.print(sc.fCapsule + 1);
     Serial.print(' ');
-    printTwoDigitsSerial(sc.hour);
+    PrintTwoDigitsSerial(sc.fHour);
     Serial.print(':');
-    printTwoDigitsSerial(sc.minute);
+    PrintTwoDigitsSerial(sc.fMinute);
     Serial.print(F(" x"));
-    Serial.print(sc.quantity);
+    Serial.print(sc.fQuantity);
     Serial.print(F(" Days:"));
-    for (uint8_t d = 0; d < 7; d++) {
-      Serial.print((sc.dayMask & (1 << d)) ? DAY_SHORT[d] : '-');
+    for (int d = 0; d < 7; ++d) {
+      Serial.print((sc.fDayMask & (1 << d)) ? kDayShort[d] : '-');
     }
     Serial.println();
   }
 }
 
-void processSerialCommand(char* cmd) {
-  size_t len = strlen(cmd);
-  while (len > 0 && (cmd[len - 1] == '\r' || cmd[len - 1] == '\n' || cmd[len - 1] == ' ')) {
-    cmd[--len] = '\0';
+// Extracts the next integer token from a space-separated String
+bool NextIntToken(const String & text, int & pos, int & outValue) {
+  int len = text.length();
+  while (pos < len && text[pos] == ' ') {
+    ++pos;
   }
-  if (len == 0) return;
+  if (pos >= len) {
+    return false;
+  }
+  int start = pos;
+  while (pos < len && text[pos] != ' ') {
+    ++pos;
+  }
+  outValue = text.substring(start, pos).toInt();
+  return true;
+}
 
-  if (len == 1) {
-    char c = tolower(cmd[0]);
-    if (c == 'u') { serialInjectedBtn = BTN_UP; return; }
-    if (c == 'd') { serialInjectedBtn = BTN_DOWN; return; }
-    if (c == 's') { serialInjectedBtn = BTN_SELECT; return; }
-    if (c == 'b') { serialInjectedBtn = BTN_BACK; return; }
-    if (c == 'm') { serialInjectedBtn = BTN_MANUAL; return; }
+void PollSerial() {
+  if (Serial.available() <= 0) {
+    return;
   }
 
-  if (strncasecmp(cmd, "HELP", 4) == 0) {
-    printHelpToSerial();
-  } else if (strncasecmp(cmd, "STATUS", 6) == 0) {
-    printStatusToSerial();
-  } else if (strncasecmp(cmd, "DISP", 4) == 0) {
-    int cap = 1, qty = 1;
-    if (sscanf(cmd + 4, "%d %d", &cap, &qty) >= 1) {
-      cap = constrain(cap, 1, NUM_CAPSULES);
-      qty = constrain(qty, 1, MAX_DOSE_QTY);
-      dispensePills((uint8_t)(cap - 1), (uint8_t)qty, "SER");
-      currentScreen = SCR_HOME;
-      screenDirty = true;
-    }
-  } else if (strncasecmp(cmd, "LOOSEN", 6) == 0) {
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (line.length() == 0) {
+    return;
+  }
+
+  // Single-letter virtual button shortcuts
+  if (line.length() == 1) {
+    char c = line[0];
+    if (c == 'u' || c == 'U') { gSerialBtn = EButton::kUp;     return; }
+    if (c == 'd' || c == 'D') { gSerialBtn = EButton::kDown;   return; }
+    if (c == 's' || c == 'S') { gSerialBtn = EButton::kSelect; return; }
+    if (c == 'b' || c == 'B') { gSerialBtn = EButton::kBack;   return; }
+    if (c == 'm' || c == 'M') { gSerialBtn = EButton::kManual; return; }
+  }
+
+  String upper = line;
+  upper.toUpperCase();
+
+  if (upper == "HELP") {
+    PrintHelpToSerial();
+  } else if (upper == "STATUS") {
+    PrintStatusToSerial();
+  } else if (upper.startsWith("DISP")) {
+    int pos = 4;
     int cap = 1;
-    if (sscanf(cmd + 6, "%d", &cap) == 1) {
-      cap = constrain(cap, 1, NUM_CAPSULES);
-      loosenCapsule((uint8_t)(cap - 1));
+    int qty = 1;
+    if (NextIntToken(line, pos, cap)) {
+      NextIntToken(line, pos, qty);
+      cap = constrain(cap, 1, kNumCapsules);
+      qty = constrain(qty, 1, kMaxDoseQty);
+      DispensePills(cap - 1, qty, "SER");
+      gCurrentScreen = EScreen::kHome;
+      gScreenDirty = true;
     }
-  } else if (strncasecmp(cmd, "SPEED", 5) == 0) {
+  } else if (upper.startsWith("LOOSEN")) {
+    int pos = 6;
+    int cap = 1;
+    if (NextIntToken(line, pos, cap)) {
+      cap = constrain(cap, 1, kNumCapsules);
+      LoosenCapsule(cap - 1);
+    }
+  } else if (upper.startsWith("SPEED")) {
+    int pos = 5;
     int spd = 1;
-    if (sscanf(cmd + 5, "%d", &spd) == 1) {
-      if (spd >= 60)      softClock.simSpeed = 60;
-      else if (spd >= 10) softClock.simSpeed = 10;
-      else                softClock.simSpeed = 1;
-      softClock.lastTickMs = millis();
+    if (NextIntToken(line, pos, spd)) {
+      if (spd >= 60)      gClock.fSimSpeed = 60;
+      else if (spd >= 10) gClock.fSimSpeed = 10;
+      else                gClock.fSimSpeed = 1;
+      gClock.fLastTickMs = millis();
       Serial.print(F("[OK] Sim speed = "));
-      Serial.print(softClock.simSpeed);
+      Serial.print(gClock.fSimSpeed);
       Serial.println('x');
-      screenDirty = true;
+      gScreenDirty = true;
     }
-  } else if (strncasecmp(cmd, "TIME", 4) == 0) {
+  } else if (upper.startsWith("TIME")) {
+    int pos = 4;
     int dow = 1, h = 8, m = 0, s = 0;
-    int parsed = sscanf(cmd + 4, "%d %d %d %d", &dow, &h, &m, &s);
-    if (parsed >= 3) {
-      softClock.dayOfWeek = constrain(dow, 0, 6);
-      softClock.hour = constrain(h, 0, 23);
-      softClock.minute = constrain(m, 0, 59);
-      softClock.second = (parsed == 4) ? constrain(s, 0, 59) : 0;
-      softClock.lastTickMs = millis();
+    if (NextIntToken(line, pos, dow) &&
+        NextIntToken(line, pos, h) &&
+        NextIntToken(line, pos, m)) {
+      NextIntToken(line, pos, s);
+      gClock.fDayOfWeek = constrain(dow, 0, 6);
+      gClock.fHour = constrain(h, 0, 23);
+      gClock.fMinute = constrain(m, 0, 59);
+      gClock.fSecond = constrain(s, 0, 59);
+      gClock.fLastTickMs = millis();
       Serial.println(F("[OK] Clock updated."));
-      screenDirty = true;
+      gScreenDirty = true;
     }
-  } else if (strncasecmp(cmd, "INV", 3) == 0) {
+  } else if (upper.startsWith("INV")) {
+    int pos = 3;
     int cap = 1, cnt = 30;
-    if (sscanf(cmd + 3, "%d %d", &cap, &cnt) == 2) {
-      cap = constrain(cap, 1, NUM_CAPSULES);
-      cnt = constrain(cnt, 0, MAX_INVENTORY);
-      store.inventory[cap - 1] = (uint16_t)cnt;
-      saveSettings();
+    if (NextIntToken(line, pos, cap) && NextIntToken(line, pos, cnt)) {
+      cap = constrain(cap, 1, kNumCapsules);
+      cnt = constrain(cnt, 0, kMaxInventory);
+      gStore.fInventory[cap - 1] = cnt;
+      SaveSettings();
       Serial.println(F("[OK] Inventory updated."));
-      screenDirty = true;
-    }
-  } else if (strncasecmp(cmd, "SCHED", 5) == 0) {
-    int id, on, cap, h, m, qty, mask;
-    if (sscanf(cmd + 5, "%d %d %d %d %d %d %d", &id, &on, &cap, &h, &m, &qty, &mask) == 7) {
-      id = constrain(id, 1, NUM_SCHEDULES) - 1;
-      store.schedules[id].enabled  = (on != 0) ? 1 : 0;
-      store.schedules[id].capsule  = (uint8_t)(constrain(cap, 1, NUM_CAPSULES) - 1);
-      store.schedules[id].hour     = (uint8_t)constrain(h, 0, 23);
-      store.schedules[id].minute   = (uint8_t)constrain(m, 0, 59);
-      store.schedules[id].quantity = (uint8_t)constrain(qty, 1, MAX_DOSE_QTY);
-      store.schedules[id].dayMask  = (uint8_t)(mask & 0x7F);
-      lastTriggeredMin[id] = -1;
-      saveSettings();
-      Serial.println(F("[OK] Schedule updated."));
-      screenDirty = true;
+      gScreenDirty = true;
     }
   } else {
     Serial.println(F("Unknown command. Type HELP."));
-  }
-}
-
-void pollSerial() {
-  while (Serial.available() > 0) {
-    char c = Serial.read();
-    if (c == '\n' || c == '\r') {
-      serialBuf[serialBufIdx] = '\0';
-      processSerialCommand(serialBuf);
-      serialBufIdx = 0;
-    } else if (serialBufIdx < sizeof(serialBuf) - 1) {
-      serialBuf[serialBufIdx++] = c;
-    }
   }
 }
 
@@ -1379,53 +1410,55 @@ void pollSerial() {
 // ============================================================================
 
 void setup() {
-  Serial.begin(SERIAL_BAUD);
+  Serial.begin(kSerialBaud);
+  Serial.setTimeout(20);
   Serial.println(F("\n=== Pill Sorting Dispenser (2-Capsule Wokwi Sim) ==="));
 
-  for (uint8_t i = 0; i < NUM_CAPSULES; i++) {
-    motors[i].begin();
+  for (int i = 0; i < kNumCapsules; ++i) {
+    gMotors[i].Begin();
   }
 
-  pinMode(IR_SENSOR_PIN, INPUT_PULLUP);
+  pinMode(kIrSensorPin, INPUT_PULLUP);
   attachInterrupt(
-      digitalPinToInterrupt(IR_SENSOR_PIN),
-      onIrSensorInterrupt,
-      IR_ACTIVE_LOW ? FALLING : RISING);
+      digitalPinToInterrupt(kIrSensorPin),
+      OnIrSensorInterrupt,
+      kIrActiveLow ? FALLING : RISING);
 
-  for (uint8_t i = 0; i < 5; i++) {
-    pinMode(buttons[i].pin, INPUT_PULLUP);
+  for (int i = 0; i < 5; ++i) {
+    gButtons[i].Begin();
   }
 
   Wire.begin();
-  lcd.init();
-  lcd.backlight();
-  showStatusMessage(F("Pill Dispenser"), F("2-Cap Wokwi Sim"), 1000);
+  gLcd.init();
+  gLcd.backlight();
+  ShowStatusMessage("Pill Dispenser", "2-Cap Wokwi Sim", 1000);
 
-  loadSettings();
-  softClock.lastTickMs = millis();
+  LoadSettings();
+  gClock.fLastTickMs = millis();
 
-  printHelpToSerial();
-  printStatusToSerial();
+  PrintHelpToSerial();
+  PrintStatusToSerial();
 
-  screenDirty = true;
+  gScreenDirty = true;
 }
 
 void loop() {
-  updateSoftClock();
-  pollSerial();
+  UpdateSoftClock();
+  PollSerial();
 
-  ButtonId btn = readButtonPress();
-  if (btn != BTN_NONE) {
-    handleButton(btn);
+  EButton btn = ReadButtonPress();
+  if (btn != EButton::kNone) {
+    HandleButton(btn);
   }
 
-  checkSchedules();
+  CheckSchedules();
 
-  unsigned long redrawInterval = (softClock.simSpeed > 1) ? 200UL : 1000UL;
-  if (currentScreen == SCR_HOME && (millis() - lastClockRedrawMs >= redrawInterval)) {
-    lastClockRedrawMs = millis();
-    renderHomeScreen();
+  unsigned long redrawInterval = (gClock.fSimSpeed > 1) ? 200UL : 1000UL;
+  if (gCurrentScreen == EScreen::kHome &&
+      (millis() - gLastClockRedrawMs >= redrawInterval)) {
+    gLastClockRedrawMs = millis();
+    RenderHomeScreen();
   } else {
-    renderScreen();
+    RenderScreen();
   }
 }
